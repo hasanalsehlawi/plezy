@@ -96,6 +96,9 @@ class PlayerTizen extends PlayerBase {
     configureTimeline(duration: timelineDuration, offset: timelineOffset);
     final sourceStart = sourcePositionFor(startPosition);
     clearTracks();
+    // Marks where this file's signals begin: the screen only counts a first
+    // frame that follows it.
+    handlePlayerEvent('start-file', null);
     setExternalSubtitleMetadata(externalSubtitles);
     resetPlaybackProgress(startPosition);
     setSeekable(false);

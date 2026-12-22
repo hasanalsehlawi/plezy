@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:plezy/mpv/mpv.dart';
 import 'package:plezy/mpv/player/platform/player_tizen.dart';
 import 'package:plezy/mpv/player/platform/subtitle_cues.dart';
+import 'package:plezy/services/playback_open_outcome.dart';
 import 'package:video_player_videohole/video_player.dart' as tizen;
 import 'package:video_player_videohole/video_player_platform_interface.dart';
 
@@ -114,6 +115,19 @@ void main() {
     expect(player.state.seekable, isTrue);
     expect(player.state.tracks.audio.map((t) => t.language), ['eng', 'jpn']);
     expect(player.state.track.audio?.id, '0');
+  });
+
+  test('an open confirms its first frame to the player screen', () async {
+    // The screen keeps its spinner up and its controls away until this does.
+    for (final uri in ['https://example.invalid/a.mkv', 'https://example.invalid/b.mkv']) {
+      final outcome = PlaybackOpenOutcome.armForTesting(player);
+
+      await player.open(Media(uri));
+      await pumpEventQueue();
+
+      expect(outcome.isSettled, isTrue);
+      expect(await outcome.firstFrame, isTrue);
+    }
   });
 
   test('the resume point is never replaced by the position from before the seek', () async {
