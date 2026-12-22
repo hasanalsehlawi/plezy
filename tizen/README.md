@@ -1,14 +1,15 @@
 # Plezy on Samsung Tizen TVs
 
 Tizen 6.0 (2021 models) or later, built with
-[flutter-tizen](https://github.com/flutter-tizen/flutter-tizen). This port has
-not been run on a TV yet.
+[flutter-tizen](https://github.com/flutter-tizen/flutter-tizen). Playback on this port
+has not been verified on a TV yet.
 
 ## Build
 
 1. Install flutter-tizen `3.47.1-tizen.1.1.2` and the Tizen SDK
    ([guide](https://github.com/flutter-tizen/flutter-tizen/blob/master/doc/install-tizen-sdk.md)).
-2. Run `tizen/build.sh`. The package lands in `build/tizen/tpk/`.
+2. Install Zig for the SQLite cross-build: `pip install ziglang==0.17.1`.
+3. Run `tizen/build.sh`. The package lands in `build/tizen/tpk/`.
 
 The `Tizen TV` GitHub workflow does the same and uploads the package as the
 `plezy-tizen` artifact.

@@ -12,3 +12,33 @@ rm tizen/tizen-manifest.xml.bak
 
 flutter-tizen pub get
 flutter-tizen build tpk --device-profile tv --dart-define=TIZEN_BUILD=true "$@"
+
+# Fix how the bundled SQLite is loaded, then sign the package again:
+# - the one package:sqlite3 bundled cannot load on a TV (see build_sqlite.sh);
+# - flutter-tizen looks for it under /opt/usr/globalapps, but a TV installs a
+#   sideloaded app under /opt/usr/home/owner/apps_rw.
+profile=""
+args=("$@")
+for i in "${!args[@]}"; do
+  case "${args[$i]}" in
+    --security-profile) profile="${args[$((i + 1))]}" ;;
+    --security-profile=*) profile="${args[$i]#*=}" ;;
+  esac
+done
+
+tpks=("$PWD"/build/tizen/tpk/*.tpk)
+[[ ${#tpks[@]} -eq 1 ]] || { echo "Expected one package in build/tizen/tpk" >&2; exit 1; }
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+tizen/build_sqlite.sh "$work/lib"
+manifest=res/flutter_assets/NativeAssetsManifest.json
+(
+  cd "$work"
+  unzip -q "${tpks[0]}" "$manifest"
+  grep -q /opt/usr/globalapps/ "$manifest" || { echo "Unexpected library path in $manifest" >&2; exit 1; }
+  sed -i.bak 's#/opt/usr/globalapps/#/opt/usr/home/owner/apps_rw/#g' "$manifest"
+  zip -q -d "${tpks[0]}" signature1.xml author-signature.xml
+  zip -q "${tpks[0]}" lib/libsqlite3.so "$manifest"
+)
+tizen package -t tpk ${profile:+-s "$profile"} -- "${tpks[0]}"
