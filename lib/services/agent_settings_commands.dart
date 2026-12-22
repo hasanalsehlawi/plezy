@@ -264,7 +264,7 @@ class AgentSettingsCommands {
       case 'download_location':
         if (Platform.isIOS) return 'Apple sandbox download location selection is not supported by the current app.';
       case 'download_on_wifi_only' || 'auto_remove_watched_downloads' || 'download_include_specials':
-        if (PlatformDetector.isAppleTV()) return 'Downloads are unavailable on Apple TV.';
+        if (!PlatformDetector.supportsDownloads()) return 'Downloads are unavailable on this TV.';
     }
     return null;
   }

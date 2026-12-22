@@ -1,3 +1,4 @@
+import '../../../utils/platform_detector.dart';
 import 'dart:async' show Timer;
 import 'dart:io' show Platform;
 
@@ -23,7 +24,7 @@ class LinuxKeepAlive extends StatefulWidget {
   /// Whether this widget repaints on the current platform. Exposed so the
   /// quiescence test can pin the policy to exactly [Platform.isLinux].
   @visibleForTesting
-  static bool get ticksOnThisPlatform => debugIsLinuxOverride ?? Platform.isLinux;
+  static bool get ticksOnThisPlatform => debugIsLinuxOverride ?? (Platform.isLinux && !PlatformDetector.isTizen());
 
   @override
   State<LinuxKeepAlive> createState() => _LinuxKeepAliveState();

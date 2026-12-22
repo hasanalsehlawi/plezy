@@ -95,7 +95,10 @@ class TvDetectionService {
     if (_initialized) return;
 
     final deviceInfo = DeviceInfoPlugin();
-    if (Platform.isAndroid) {
+    if (PlatformDetector.isTizen()) {
+      _detected = true;
+      _detectionReasons = const ['tizen'];
+    } else if (Platform.isAndroid) {
       final nativeDetection = await _getNativeAndroidTvDetection();
       final detection =
           nativeDetection ?? detectAndroidTvFromSystemFeatures((await deviceInfo.androidInfo).systemFeatures);
@@ -215,6 +218,24 @@ class TvDetectionService {
 }
 
 class PlatformDetector {
+  /// Set by `tizen/build.sh`. The runtime check covers a `flutter-tizen run`
+  /// without the define: Tizen reports itself as Linux to Dart, so missing it
+  /// would take every desktop code path.
+  static final bool _isTizenHost =
+      const bool.fromEnvironment('TIZEN_BUILD') || (Platform.isLinux && File('/etc/tizen-release').existsSync());
+
+  static bool? _debugTizenOverride;
+
+  /// Samsung Tizen TV. `Platform.isLinux` is also true there.
+  static bool isTizen() => _debugTizenOverride ?? _isTizenHost;
+
+  @visibleForTesting
+  static void debugSetTizenOverride(bool? value) => _debugTizenOverride = value;
+
+  /// Apple TV has nowhere durable to put media, and the TV builds for Tizen
+  /// have no background transfer plugin.
+  static bool supportsDownloads() => !isAppleTV() && !isTizen();
+
   static bool isTV() {
     return TvDetectionService.isTVSync();
   }
@@ -281,7 +302,7 @@ class PlatformDetector {
   /// BuildContext. Use for OS-level capability checks (window state, native
   /// keyboard, etc.); use [isDesktop] for layout decisions.
   static bool isDesktopOS() {
-    return _debugIsDesktopOSOverride ?? (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
+    return _debugIsDesktopOSOverride ?? (!isTizen() && (Platform.isWindows || Platform.isMacOS || Platform.isLinux));
   }
 
   static bool? _debugIsDesktopOSOverride;
@@ -317,6 +338,7 @@ class PlatformDetector {
   }
 
   static bool supportsExternalPlayers() {
+    if (isTizen()) return false;
     return Platform.isAndroid || Platform.isIOS || Platform.isMacOS || Platform.isLinux || Platform.isWindows;
   }
 
@@ -334,6 +356,8 @@ class PlatformDetector {
     // and the AVFoundation fallback in the ao list
     // (shared/apple/MpvPlayer/MpvPlayerCoreBase.swift) takes it. 2.14.0 pinned
     // CoreAudio alone, where a declined bitstream silenced playback instead.
+    // The Tizen player API has no bitstream output switch.
+    if (isTizen()) return false;
     return Platform.isIOS ||
         Platform.isMacOS ||
         Platform.isWindows ||

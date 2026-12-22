@@ -1,0 +1,68 @@
+name: Tizen TV
+
+# Builds the Samsung TV package. It is signed with a throwaway certificate, so
+# it has to be re-signed with a Samsung certificate before a TV will install it
+# (tizen/README.md).
+on:
+  push:
+    branches:
+      - main
+    paths: &paths
+      - "lib/**"
+      - "assets/**"
+      - "packages/**"
+      - "tizen/**"
+      - "pubspec.*"
+      - ".github/workflows/tizen.yml"
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tpk:
+    name: Build TPK
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          sudo add-apt-repository -y ppa:deadsnakes/ppa
+          sudo apt-get update
+          sudo apt-get install -y libncurses5 python3.8 libpython3.8 gettext libkf5itemmodels5 libkf5kiowidgets5 \
+            libkchart2 dbus-x11 gnome-keyring
+
+      - name: Install the Tizen SDK
+        run: |
+          curl -fsSL https://download.tizen.org/sdk/Installer/tizen-sdk_10.0/web-cli_Tizen_SDK_10.0_ubuntu-64.bin -o install.bin
+          chmod +x install.bin
+          ./install.bin --accept-license "$HOME/tizen-studio"
+          rm install.bin
+          "$HOME/tizen-studio/package-manager/package-manager-cli.bin" install \
+            NativeToolchain-Gcc-9.2 IOT-Headed-6.0-NativeAppDevelopment-CLI
+
+      - name: Install flutter-tizen
+        run: |
+          git clone --depth 1 --branch 3.47.1-tizen.1.1.2 https://github.com/flutter-tizen/flutter-tizen.git "$HOME/flutter-tizen"
+          echo "$HOME/flutter-tizen/bin" >> "$GITHUB_PATH"
+          echo "$HOME/tizen-studio/tools/ide/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          dbus-run-session -- bash -euo pipefail -c '
+            echo tizen | gnome-keyring-daemon --unlock
+            tizen certificate -a tizen -p tizen -f tizen
+            tizen security-profiles add -n tizen -a "$HOME/tizen-studio-data/keystore/author/tizen.p12" -p tizen
+            tizen/build.sh --security-profile tizen
+          '
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plezy-tizen
+          path: build/tizen/tpk/*.tpk
+          if-no-files-found: error

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:material_symbols_icons/symbols.dart';
 import 'package:window_manager/window_manager.dart' show windowManager;
+import '../utils/platform_detector.dart';
 import '../mixins/disposable_change_notifier_mixin.dart';
 import '../services/native_window_service.dart';
 import '../services/settings_binding_owner.dart';
@@ -190,7 +191,9 @@ class ThemeProvider extends ChangeNotifier with DisposableChangeNotifierMixin, W
   /// Static so startup can theme the frame as soon as settings load, before this provider exists.
   static void applyWindowChromeBrightness(bool dark) {
     final Future<void> applied;
-    if (Platform.isLinux) {
+    if (PlatformDetector.isTizen()) {
+      return;
+    } else if (Platform.isLinux) {
       applied = windowManager.setBrightness(dark ? Brightness.dark : Brightness.light);
     } else if (Platform.isWindows) {
       applied = NativeWindowService.setDarkMode(dark);

@@ -165,6 +165,8 @@ class _LogsScreenState extends State<LogsScreen> with MountedSetStateMixin {
       final info = await deviceInfo.macOsInfo;
       buffer.writeln('macOS ${info.osRelease}');
       buffer.writeln(info.model);
+    } else if (PlatformDetector.isTizen()) {
+      buffer.writeln('Tizen ${Platform.operatingSystemVersion}');
     } else if (Platform.isLinux) {
       final info = await deviceInfo.linuxInfo;
       buffer.writeln('Linux ${info.versionId ?? info.id}');
