@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../utils/platform_detector.dart';
 import '../models/seerr/seerr_session.dart';
 import '../utils/app_logger.dart';
 import '../utils/log_redaction_manager.dart';
@@ -208,7 +209,8 @@ abstract final class PrefsRecovery {
   /// Whether a repair can be attempted on this platform. Only the desktop
   /// implementations use a single JSON file we can salvage and quarantine;
   /// Android, iOS and macOS delegate to platform-native stores.
-  static bool get isSupportedPlatform => _supportedPlatformOverride ?? (Platform.isWindows || Platform.isLinux);
+  static bool get isSupportedPlatform =>
+      _supportedPlatformOverride ?? (Platform.isWindows || (Platform.isLinux && !PlatformDetector.isTizen()));
 
   static bool? _supportedPlatformOverride;
 

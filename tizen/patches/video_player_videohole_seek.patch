@@ -1,0 +1,57 @@
+Changes to video_player_videohole 0.6.3 that tizen/build.sh applies: retry a refused
+seek at the nearest key frame, and report the TV's error code when both fail.
+
+--- a/tizen/src/ffi_messages.cc	2026-12-23 16:57:14.970172383 +0000
++++ b/tizen/src/ffi_messages.cc	2026-12-23 16:57:14.985324218 +0000
+@@ -23,6 +23,8 @@
+ #include <string>
+ #include <variant>
+ 
++extern int plezy_last_seek_error;
++
+ #include "../third_party/nlohmann_json/json.hpp"
+ #include "log.h"
+ #include "media_player.h"
+@@ -269,7 +271,7 @@
+              position_ms,
+              video_player_videohole_tizen::VideoPlayer::SeekCompletedCallback())
+              ? 0
+-             : -1;
++             : plezy_last_seek_error;
+ }
+ 
+ int64_t ffi_get_position(int64_t player_id) {
+--- a/tizen/src/media_player.cc	2026-12-23 16:57:14.967095086 +0000
++++ b/tizen/src/media_player.cc	2026-12-23 16:57:14.984397644 +0000
+@@ -13,6 +13,9 @@
+ 
+ #include "log.h"
+ 
++// Why the TV refused the last seek; ffi_seek_to hands it to Dart.
++int plezy_last_seek_error = -1;
++
+ namespace video_player_videohole_tizen {
+ 
+ static std::string RotationToString(player_display_rotation_e rotation) {
+@@ -331,6 +334,7 @@
+ 
+   if (is_seeking_) {
+     LOG_ERROR("[MediaPlayer] Seek is already in progress.");
++    plezy_last_seek_error = -1;
+     return false;
+   }
+ 
+@@ -340,6 +344,13 @@
+   int ret =
+       player_set_play_position(player_, position, true, OnSeekCompleted, this);
+   if (ret != PLAYER_ERROR_NONE) {
++    // Some streams refuse a frame-exact seek; the nearest key frame will do.
++    LOG_ERROR("[MediaPlayer] Accurate seek failed: %s.", get_error_message(ret));
++    ret = player_set_play_position(player_, position, false, OnSeekCompleted,
++                                   this);
++  }
++  if (ret != PLAYER_ERROR_NONE) {
++    plezy_last_seek_error = ret;
+     on_seek_completed_ = nullptr;
+     is_seeking_ = false;
+     LOG_ERROR("[MediaPlayer] player_set_play_position failed: %s.",

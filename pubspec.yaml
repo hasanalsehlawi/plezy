@@ -100,6 +100,17 @@ dependencies:
   openwatchparty: ^1.1.0
   # The connector passed to openwatchparty, which logs relay connect failures.
   web_socket: ^1.0.1
+  # Samsung Tizen TV (flutter-tizen builds; see tizen/README.md). The *_tizen
+  # packages only declare a tizen platform, so other builds ignore them, and
+  # video_player_videohole is the Tizen player backend (PlayerTizen).
+  video_player_videohole: ^0.6.3
+  wakelock_plus_tizen: ^2.0.0
+  shared_preferences_tizen: ^2.3.5
+  url_launcher_tizen: ^2.1.9
+  path_provider_tizen: ^2.3.3
+  device_info_plus_tizen: ^1.4.3
+  connectivity_plus_tizen: ^1.3.3
+  package_info_plus_tizen: ^1.1.2
 
 dev_dependencies:
   archive: ^4.0.9

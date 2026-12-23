@@ -2,6 +2,7 @@ import 'dart:io' show Platform;
 
 import '../../models/audio_channel_limit.dart';
 import '../../media/playback_rate.dart';
+import '../../utils/platform_detector.dart';
 import '../models.dart';
 import 'audio_rendering_mode.dart';
 import 'platform/player_android.dart';
@@ -9,6 +10,7 @@ import 'player_native.dart';
 import 'player_state.dart';
 import 'player_streams.dart';
 import 'platform/player_linux.dart';
+import 'platform/player_tizen.dart';
 import 'platform/player_windows.dart';
 import 'video_decoder_hold.dart';
 
@@ -401,6 +403,7 @@ abstract class Player {
   /// - Android: [PlayerNative] using MPV (default) or [PlayerAndroid] using ExoPlayer (opt-in)
   /// - Windows: [PlayerWindows] using libmpv with native window embedding
   /// - Linux: [PlayerLinux] using libmpv on a native Wayland video plane
+  /// - Tizen TV: [PlayerTizen] using the TV's own media player
   ///
   /// On Android, pass [useExoPlayer] to override the default:
   /// - false: Use MPV (default, more features, ASS subtitle rendering)
@@ -412,6 +415,10 @@ abstract class Player {
   /// software ones, where DV reshaping can actually happen (see
   /// MpvPlayerCore.initialVideoOutput; #2010).
   factory Player({bool? useExoPlayer, bool hardwareDecoding = true}) {
+    // Before the Linux branch: Tizen reports itself as Linux.
+    if (PlatformDetector.isTizen()) {
+      return PlayerTizen();
+    }
     if (Platform.isAndroid) {
       // Default to MPV on Android, with ExoPlayer as the opt-in alternative.
       // The caller should pass useExoPlayer based on SettingsService.useExoPlayer.
@@ -445,6 +452,9 @@ abstract class Player {
   /// `PlaybackCoordinator`), and the video core only exists while the video
   /// player screen is open.
   factory Player.audio() {
+    if (PlatformDetector.isTizen()) {
+      return PlayerTizen(audioOnly: true);
+    }
     if (Platform.isAndroid || Platform.isMacOS || Platform.isIOS || Platform.isWindows || Platform.isLinux) {
       return PlayerNative.audio();
     }

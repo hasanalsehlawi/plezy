@@ -257,10 +257,15 @@ abstract class PlayerBase with PlayerStreamControllersMixin implements Player {
 
   String get logPrefix;
 
+  /// False for a backend driven from Dart (Tizen), which has no platform
+  /// channels of its own to listen on, own or release.
+  @protected
+  bool get usesNativeChannels => true;
+
   PlayerBase() {
-    _nativeOwnershipReady = _eventChannelOwners[eventChannel.name]?._nativeRelease.future;
+    _nativeOwnershipReady = usesNativeChannels ? _eventChannelOwners[eventChannel.name]?._nativeRelease.future : null;
     _streams = createStreams();
-    _setupEventListener();
+    if (usesNativeChannels) _setupEventListener();
     _logSubscription = logController.stream.listen(_forwardToAppLogger);
   }
 
@@ -1670,6 +1675,12 @@ abstract class PlayerBase with PlayerStreamControllersMixin implements Player {
   Future<void> dispose({bool preserveDisplayMode = false}) async {
     if (_disposed) return;
     _disposed = true;
+
+    if (!usesNativeChannels) {
+      await _logSubscription?.cancel();
+      await closeStreamControllers();
+      return;
+    }
 
     final channelName = eventChannel.name;
     if (identical(_eventChannelOwners[channelName], this)) {

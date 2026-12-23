@@ -32,6 +32,7 @@ import '../services/offline_mode_source.dart';
 import '../services/download_storage_service.dart';
 import '../i18n/strings.g.dart';
 import '../utils/app_logger.dart';
+import '../utils/platform_detector.dart';
 import '../utils/serial_future_queue.dart';
 import '../utils/active_client_scope.dart';
 import '../utils/codec_utils.dart';
@@ -240,7 +241,8 @@ class DownloadManagerService {
   int _consecutiveQueueFailures = 0;
   static const _maxConsecutiveFailures = 3;
 
-  static bool get platformDownloadsSupported => downloadsSupportedFor(tvosBuild: _tvosBuild);
+  static bool get platformDownloadsSupported =>
+      !PlatformDetector.isTizen() && downloadsSupportedFor(tvosBuild: _tvosBuild);
 
   @visibleForTesting
   static bool downloadsSupportedFor({required bool tvosBuild}) => !tvosBuild;

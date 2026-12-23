@@ -265,6 +265,9 @@ class GamepadService with WindowListener {
   static bool get _isDesktop => PlatformDetector.isDesktopOS();
 
   void start() async {
+    // universal_gamepad has no Tizen implementation; the TV remote arrives as
+    // ordinary key events.
+    if (PlatformDetector.isTizen()) return;
     appLogger.i('GamepadService: Starting on ${Platform.operatingSystem}');
 
     try {
