@@ -11,6 +11,13 @@ sed -i.bak "s/\(<manifest[^>]* version=\"\)[^\"]*\"/\1${version}\"/" tizen/tizen
 rm tizen/tizen-manifest.xml.bak
 
 flutter-tizen pub get
+
+# The TV player plugin needs a fix to its seeking (see the patch's header).
+plugin="$(sed -n 's#.*"rootUri": "file://\(.*/video_player_videohole-[^"/]*\)".*#\1#p' .dart_tool/package_config.json)"
+[[ -d "$plugin" ]] || { echo "video_player_videohole not found" >&2; exit 1; }
+if ! grep -q plezy_last_seek_error "$plugin/tizen/src/media_player.cc"; then
+  patch -d "$plugin" -p1 --no-backup-if-mismatch < tizen/patches/video_player_videohole_seek.patch
+fi
 flutter-tizen build tpk --device-profile tv --dart-define=TIZEN_BUILD=true "$@"
 
 # Fix how the bundled SQLite is loaded, then sign the package again:

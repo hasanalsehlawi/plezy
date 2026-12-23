@@ -27,6 +27,14 @@ import 'subtitle_cues.dart';
 class PlayerTizen extends PlayerBase {
   PlayerTizen({this.audioOnly = false});
 
+  /// How long to wait before each further try at a resume point the TV refused.
+  static const _resumeRetryDelays = [Duration(milliseconds: 500), Duration(seconds: 1), Duration(seconds: 2)];
+
+  /// The plugin queues seeks behind the one in flight, so a completion the TV
+  /// never reports would otherwise hold up every later one.
+  @visibleForTesting
+  static Duration seekTimeout = const Duration(seconds: 8);
+
   /// Used for music: nothing ever puts this player's video on screen.
   final bool audioOnly;
 
@@ -119,7 +127,8 @@ class PlayerTizen extends PlayerBase {
       final duration = next.value.duration.end;
       handlePropertyChange('duration', duration.inMilliseconds / 1000);
       setSeekable(duration > Duration.zero);
-      if (media.start != null && sourceStart > Duration.zero) await next.seekTo(sourceStart);
+      var resumePending = media.start != null && sourceStart > Duration.zero;
+      if (resumePending) resumePending = !await _trySeek(next, sourceStart);
       if (stale()) return;
 
       await _publishTracks(next, externalSubtitles ?? const []);
@@ -127,6 +136,14 @@ class PlayerTizen extends PlayerBase {
       await next.setVolume(_volume / 100);
       if (play) await next.play();
       if (_rate != 1) await setRate(_rate);
+      // Some streams refuse to seek until they have been playing for a moment.
+      // A refused resume point is not a reason to fail the whole playback.
+      for (final delay in _resumeRetryDelays) {
+        if (!resumePending || stale()) break;
+        await Future<void>.delayed(delay);
+        if (stale()) return;
+        resumePending = !await _trySeek(next, sourceStart);
+      }
       if (stale()) return;
 
       handlePropertyChange('paused-for-cache', false);
@@ -138,6 +155,19 @@ class PlayerTizen extends PlayerBase {
       handlePropertyChange('paused-for-cache', false);
       _fail('$error');
     }
+  }
+
+  /// Whether the TV took the seek.
+  Future<bool> _trySeek(tizen.VideoPlayerController source, Duration position) async {
+    try {
+      await source.seekTo(position).timeout(seekTimeout);
+      return true;
+    } on PlatformException catch (e) {
+      appLogger.w('TizenPlayer: seek to ${position.inMilliseconds}ms refused', error: e);
+    } on TimeoutException catch (e) {
+      appLogger.w('TizenPlayer: seek to ${position.inMilliseconds}ms never finished', error: e);
+    }
+    return false;
   }
 
   void _fail(String message) {
@@ -229,7 +259,14 @@ class PlayerTizen extends PlayerBase {
   Future<void> seek(Duration position) async {
     final source = controller.value;
     if (source == null) return;
-    await runSeek(position, () => source.seekTo(sourcePositionFor(position)));
+    try {
+      await runSeek(position, () => source.seekTo(sourcePositionFor(position)).timeout(seekTimeout));
+    } on PlatformException catch (e) {
+      // runSeek has already put the playhead back.
+      appLogger.w('TizenPlayer: seek refused', error: e);
+    } on TimeoutException catch (e) {
+      appLogger.w('TizenPlayer: seek never finished', error: e);
+    }
   }
 
   @override

@@ -13,6 +13,7 @@ class _FakeTizenPlatform extends VideoPlayerPlatform {
   final calls = <String>[];
   final events = <int, StreamController<VideoEvent>>{};
   bool failPrepare = false;
+  int refuseSeeks = 0;
   int _nextId = 1;
 
   int get lastId => _nextId - 1;
@@ -65,7 +66,13 @@ class _FakeTizenPlatform extends VideoPlayerPlatform {
   Future<void> setPlaybackSpeed(int playerId, double speed) async => calls.add('speed $speed');
 
   @override
-  Future<void> seekTo(int playerId, Duration position) async => calls.add('seek ${position.inSeconds}');
+  Future<void> seekTo(int playerId, Duration position) async {
+    calls.add('seek ${position.inSeconds}');
+    if (refuseSeeks > 0) {
+      refuseSeeks--;
+      throw PlatformException(code: 'FFI_SEEK_TO_FAILED', message: 'FFI seekTo failed with code: -1');
+    }
+  }
 
   @override
   Future<Duration> getPosition(int playerId) async => Duration.zero;
@@ -142,6 +149,39 @@ void main() {
     expect(positions, everyElement(const Duration(seconds: 30)));
     expect(player.state.position, const Duration(seconds: 30));
     await subscription.cancel();
+  });
+
+  test('a resume point the TV refuses at first is tried again while playing', () async {
+    platform.refuseSeeks = 2;
+    final outcome = PlaybackOpenOutcome.armForTesting(player);
+
+    await player.open(Media('https://example.invalid/a.mkv', start: const Duration(seconds: 30)));
+    await pumpEventQueue();
+
+    expect(platform.calls.where((c) => c == 'seek 30' || c == 'play'), ['seek 30', 'play', 'seek 30', 'seek 30']);
+    expect(await outcome.firstFrame, isTrue);
+  });
+
+  test('a stream that never takes the resume point still plays', () async {
+    platform.refuseSeeks = 100;
+    final outcome = PlaybackOpenOutcome.armForTesting(player);
+
+    await player.open(Media('https://example.invalid/a.mkv', start: const Duration(seconds: 30)));
+    await pumpEventQueue();
+
+    expect(platform.calls.where((c) => c == 'seek 30'), hasLength(4));
+    expect(await outcome.firstFrame, isTrue);
+  });
+
+  test('a refused skip leaves the playhead where it was and does not throw', () async {
+    await player.open(Media('https://example.invalid/a.mkv'));
+    platform.refuseSeeks = 1;
+
+    await player.seek(const Duration(seconds: 10));
+
+    expect(player.state.position, Duration.zero);
+    await player.seek(const Duration(seconds: 20));
+    expect(player.state.position, const Duration(seconds: 20));
   });
 
   test('selecting tracks reaches the TV player', () async {
