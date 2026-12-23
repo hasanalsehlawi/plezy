@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,11 +10,15 @@ import 'package:plezy/services/playback_open_outcome.dart';
 import 'package:video_player_videohole/video_player.dart' as tizen;
 import 'package:video_player_videohole/video_player_platform_interface.dart';
 
+import 'matroska_test_file.dart';
+
 class _FakeTizenPlatform extends VideoPlayerPlatform {
   final calls = <String>[];
   final events = <int, StreamController<VideoEvent>>{};
   bool failPrepare = false;
   int refuseSeeks = 0;
+  Duration position = Duration.zero;
+  bool failCuts = false;
   int _nextId = 1;
 
   int get lastId => _nextId - 1;
@@ -26,6 +31,7 @@ class _FakeTizenPlatform extends VideoPlayerPlatform {
     final id = _nextId++;
     events[id] = StreamController<VideoEvent>();
     calls.add('create ${dataSource.uri}');
+    if (failCuts) failPrepare = RegExp(r'/\d+/file.mkv$').hasMatch(dataSource.uri!);
     return id;
   }
 
@@ -75,7 +81,7 @@ class _FakeTizenPlatform extends VideoPlayerPlatform {
   }
 
   @override
-  Future<Duration> getPosition(int playerId) async => Duration.zero;
+  Future<Duration> getPosition(int playerId) async => position;
 
   @override
   Future<DurationRange> getDuration(int playerId) async => DurationRange(Duration.zero, const Duration(minutes: 10));
@@ -195,6 +201,109 @@ void main() {
     platform.calls.clear();
     await proxied.open(Media('https://example.invalid/start.m3u8'));
     expect(platform.calls, contains('create https://example.invalid/start.m3u8'));
+  });
+
+  group('a file the TV refuses to seek in', () {
+    late PlayerTizen proxied;
+    late String address;
+
+    setUp(() async {
+      PlayerTizen.reopenDelay = const Duration(milliseconds: 20);
+      platform.refuseSeeks = 1000;
+      // The test binding answers every request with 400 otherwise.
+      final overrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      final server = await serveFile(matroskaFile());
+      address = 'http://127.0.0.1:${server.port}/file.mkv';
+      proxied = PlayerTizen();
+      addTearDown(() async {
+        await proxied.dispose();
+        await server.close(force: true);
+        HttpOverrides.global = overrides;
+      });
+    });
+
+    Iterable<String> opened() => platform.calls.where((call) => call.startsWith('create '));
+
+    test('resumes by opening it at the resume point', () async {
+      final outcome = PlaybackOpenOutcome.armForTesting(proxied);
+
+      await proxied.open(Media(address, start: const Duration(seconds: 304)));
+
+      expect(await outcome.firstFrame, isTrue);
+      expect(opened(), [endsWith('/file.mkv'), endsWith('/1/file.mkv')]);
+      expect(platform.calls.where((call) => call.startsWith('seek ')), ['seek 304']);
+      expect(platform.calls.last, isNot('pause'));
+      platform.position = const Duration(seconds: 1);
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      expect(proxied.state.position, const Duration(seconds: 301));
+      expect(proxied.state.duration, const Duration(minutes: 10));
+    });
+
+    test('skips by opening it there, keeping what was chosen', () async {
+      await proxied.open(Media(address));
+      await proxied.selectAudioTrack(proxied.state.tracks.audio.last);
+      await proxied.setVolume(40);
+      platform.calls.clear();
+
+      await proxied.seek(const Duration(seconds: 120));
+
+      expect(platform.calls, containsAllInOrder([endsWith('/1/file.mkv'), 'track audio 1', 'volume 0.4', 'play']));
+      expect(proxied.state.position, const Duration(seconds: 120));
+      platform.position = const Duration(seconds: 3);
+      await Future<void>.delayed(const Duration(milliseconds: 1200));
+      expect(proxied.state.position, const Duration(seconds: 123));
+    });
+
+    test('stays paused when skipping while paused', () async {
+      await proxied.open(Media(address));
+      await proxied.pause();
+      platform.calls.clear();
+
+      await proxied.seek(const Duration(seconds: 120));
+
+      expect(platform.calls, isNot(contains('play')));
+      expect(proxied.state.playing, isFalse);
+    });
+
+    test('a run of skips opens it only for the last', () async {
+      await proxied.open(Media(address));
+      await proxied.seek(const Duration(seconds: 20));
+      platform.calls.clear();
+
+      await Future.wait([
+        for (final s in [30, 40, 50, 60]) proxied.seek(Duration(seconds: s)),
+      ]);
+
+      expect(opened(), hasLength(1));
+      expect(proxied.state.position, const Duration(seconds: 60));
+    });
+
+    test('keeps playing from the start when the TV rejects that too', () async {
+      platform.failCuts = true;
+      await proxied.open(Media(address));
+
+      await proxied.seek(const Duration(seconds: 120));
+
+      expect(opened().last, endsWith('/file.mkv'));
+      expect(opened().last, isNot(endsWith('/1/file.mkv')));
+      expect(platform.calls, contains('play'));
+      expect(proxied.state.position, Duration.zero);
+    });
+
+    test('goes back to its place when the plugin restarts it', () async {
+      await proxied.open(Media(address));
+      await proxied.seek(const Duration(seconds: 120));
+      platform.position = const Duration(seconds: 45);
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+
+      platform.position = Duration.zero;
+      platform.calls.clear();
+      await Future<void>.delayed(const Duration(milliseconds: 1000));
+
+      expect(opened(), hasLength(1));
+      expect(proxied.state.position, const Duration(seconds: 160));
+    });
   });
 
   test('selecting tracks reaches the TV player', () async {

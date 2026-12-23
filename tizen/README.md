@@ -1,8 +1,7 @@
 # Plezy on Samsung Tizen TVs
 
 Tizen 6.0 (2021 models) or later, built with
-[flutter-tizen](https://github.com/flutter-tizen/flutter-tizen). Playback on this port
-has not been verified on a TV yet.
+[flutter-tizen](https://github.com/flutter-tizen/flutter-tizen).
 
 ## Build
 
@@ -39,4 +38,9 @@ Playback uses the TV's own player through `video_player_videohole`, not mpv:
   quality to have the server transcode anything it rejects.
 - External subtitles (SRT, WebVTT, ASS) are drawn as plain text. Image-based
   subtitles (PGS, VobSub) are not drawn; have the server burn them in.
+- Files are handed to the TV's player over loopback (`TizenStreamProxy`). The TV
+  refuses to seek in some of them (error -26476510, "invalid state"). A Matroska
+  file is then opened again at the wanted time, so resuming and skipping take a
+  moment and land on the key frame before it (or the next one, when skipping
+  ahead would otherwise not move).
 - No downloads, external players or system media controls.

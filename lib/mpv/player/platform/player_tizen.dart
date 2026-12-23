@@ -40,6 +40,16 @@ class PlayerTizen extends PlayerBase {
   @visibleForTesting
   static Duration seekTimeout = const Duration(seconds: 8);
 
+  /// How long to collect further skips before the source is opened again for
+  /// one; holding a skip button sends several a second.
+  @visibleForTesting
+  static Duration reopenDelay = const Duration(milliseconds: 250);
+
+  /// How far playback has to fall back, without a seek, to count as restarted.
+  static const _restartMargin = Duration(seconds: 10);
+
+  static const _reopenTimeout = Duration(seconds: 40);
+
   /// Used for music: nothing ever puts this player's video on screen.
   final bool audioOnly;
 
@@ -62,6 +72,29 @@ class PlayerTizen extends PlayerBase {
   /// Set once the source sits at its resume point. The position the plugin
   /// reports before then would overwrite the one the open was asked for.
   bool _ready = false;
+
+  /// Set once the TV refused to seek in this file. Later seeks open the file
+  /// again at the wanted time instead ([_reopenAt]).
+  bool _seeksByReopening = false;
+
+  /// That did not work for this file either.
+  bool _cannotReopen = false;
+
+  /// Where the open source starts in the file; not zero once it was reopened.
+  Duration _sourceStart = Duration.zero;
+
+  /// The position reported last, unless a seek came after it.
+  Duration? _lastPosition;
+
+  int _seeksInFlight = 0;
+
+  Duration? _reopenTarget;
+  Future<bool>? _reopening;
+
+  /// What the open source is meant to be doing, to carry over to the next.
+  bool _wantsPlaying = false;
+  tizen.Track? _chosenAudio;
+  tizen.Track? _chosenText;
 
   List<Map<String, Object?>> _trackList = const [];
   String _subtitleId = SubtitleTrack.off.id;
@@ -118,24 +151,24 @@ class PlayerTizen extends PlayerBase {
     handlePropertyChange('paused-for-cache', true);
 
     try {
-      final next = await _openSource(media, isLive: isLive, stale: stale);
-      if (next == null || stale()) return;
-      next.addListener(() {
-        if (!stale()) _onValue(next);
-      });
+      _wantsPlaying = play;
+      final first = await _openSource(media, isLive: isLive, stale: stale);
+      if (first == null || stale()) return;
+      _listenTo(first);
 
       handlePlayerEvent('file-loaded', null);
-      final duration = next.value.duration.end;
+      final duration = first.value.duration.end;
       handlePropertyChange('duration', duration.inMilliseconds / 1000);
       setSeekable(duration > Duration.zero);
-      var resumePending = media.start != null && sourceStart > Duration.zero;
-      if (resumePending) resumePending = !await _trySeek(next, sourceStart);
+      await _publishTracks(first, externalSubtitles ?? const []);
       if (stale()) return;
 
-      await _publishTracks(next, externalSubtitles ?? const []);
+      var resumePending = media.start != null && sourceStart > Duration.zero;
+      if (resumePending) resumePending = !await _seekSource(sourceStart);
       if (stale()) return;
-      await next.setVolume(_volume / 100);
-      if (play) await next.play();
+
+      await controller.value?.setVolume(_volume / 100);
+      if (_wantsPlaying) await controller.value?.play();
       if (_rate != 1) await setRate(_rate);
       // Some streams refuse to seek until they have been playing for a moment.
       // A refused resume point is not a reason to fail the whole playback.
@@ -143,19 +176,34 @@ class PlayerTizen extends PlayerBase {
         if (!resumePending || stale()) break;
         await Future<void>.delayed(delay);
         if (stale()) return;
-        resumePending = !await _trySeek(next, sourceStart);
+        final source = controller.value;
+        if (source != null) resumePending = !await _trySeek(source, sourceStart);
       }
       if (stale()) return;
 
       handlePropertyChange('paused-for-cache', false);
       handlePlayerEvent('playback-restart', null);
       _ready = true;
-      _onValue(next);
+      final source = controller.value;
+      if (source != null) _onValue(source);
     } catch (error) {
       if (stale()) return;
       handlePropertyChange('paused-for-cache', false);
       _fail('$error');
     }
+  }
+
+  void _listenTo(tizen.VideoPlayerController source) {
+    source.addListener(() {
+      if (!disposed && controller.value == source) _onValue(source);
+    });
+  }
+
+  Future<tizen.VideoPlayerController> _initialize(String address, Map<String, String> headers) async {
+    final next = tizen.VideoPlayerController.network(address, httpHeaders: headers);
+    controller.value = next;
+    await next.initialize();
+    return next;
   }
 
   /// The initialized controller for [media], or null once another open or a
@@ -175,13 +223,6 @@ class PlayerTizen extends PlayerBase {
         !uri.path.endsWith('.m3u8') &&
         !uri.path.endsWith('.mpd');
 
-    Future<tizen.VideoPlayerController> initialize(String address, Map<String, String> headers) async {
-      final next = tizen.VideoPlayerController.network(address, httpHeaders: headers);
-      controller.value = next;
-      await next.initialize();
-      return next;
-    }
-
     if (proxied) {
       try {
         final proxy = await TizenStreamProxy.start(uri, media.headers ?? const {});
@@ -191,7 +232,7 @@ class PlayerTizen extends PlayerBase {
         }
         _proxy = proxy;
         // The headers go to the server, from the proxy.
-        return await initialize('${proxy.url}', const {});
+        return await _initialize('${proxy.url}', const {});
       } catch (e) {
         if (stale()) return null;
         appLogger.w('TizenPlayer: could not open through the proxy, opening directly', error: e.runtimeType);
@@ -199,14 +240,14 @@ class PlayerTizen extends PlayerBase {
         if (stale()) return null;
       }
     }
-    return initialize(media.uri, media.headers ?? const {});
+    return _initialize(media.uri, media.headers ?? const {});
   }
 
-  Future<void> _closeSource() async {
+  Future<void> _closeSource({bool keepProxy = false}) async {
     final previous = controller.value;
-    final proxy = _proxy;
+    final proxy = keepProxy ? null : _proxy;
     controller.value = null;
-    _proxy = null;
+    if (!keepProxy) _proxy = null;
     try {
       await previous?.dispose();
     } catch (e) {
@@ -217,6 +258,7 @@ class PlayerTizen extends PlayerBase {
 
   /// Whether the TV took the seek.
   Future<bool> _trySeek(tizen.VideoPlayerController source, Duration position) async {
+    _seeksInFlight++;
     try {
       await source.seekTo(position).timeout(seekTimeout);
       return true;
@@ -224,8 +266,149 @@ class PlayerTizen extends PlayerBase {
       appLogger.w('TizenPlayer: seek to ${position.inMilliseconds}ms refused', error: e);
     } on TimeoutException catch (e) {
       appLogger.w('TizenPlayer: seek to ${position.inMilliseconds}ms never finished', error: e);
+    } finally {
+      _seeksInFlight--;
+      _lastPosition = null;
     }
     return false;
+  }
+
+  /// Brings playback to [position] in the source, by seeking or, where the TV
+  /// refuses that, by opening the file again from there.
+  Future<bool> _seekSource(Duration position) async {
+    _lastPosition = null;
+    if (!_seeksByReopening) {
+      final source = controller.value;
+      if (source == null) return false;
+      if (await _trySeek(source, position)) return true;
+      if (_proxy == null || _cannotReopen || controller.value != source) return false;
+      _seeksByReopening = true;
+    }
+    _reopenTarget = position;
+    if (_reopening case final running?) return running;
+    final started = _reopening = _reopenUntilSettled();
+    try {
+      return await started;
+    } finally {
+      // Another file may have been opened meanwhile, with a seek of its own.
+      if (identical(_reopening, started)) _reopening = null;
+    }
+  }
+
+  /// Serves the newest [_reopenTarget], and any that arrives while at it.
+  Future<bool> _reopenUntilSettled() async {
+    final generation = _generation;
+    var landed = false;
+    while (true) {
+      // Not while opening: there is only the resume point to wait for.
+      if (_ready || landed) await Future<void>.delayed(reopenDelay);
+      final target = _reopenTarget;
+      if (target == null || disposed || generation != _generation) return landed;
+      _reopenTarget = null;
+      landed = await _reopenAt(target, generation);
+      if (!landed) {
+        _reopenTarget = null;
+        return false;
+      }
+      if (_reopenTarget == null) return true;
+    }
+  }
+
+  Future<bool> _reopenAt(Duration target, int generation) async {
+    bool stale() => disposed || generation != _generation;
+    final proxy = _proxy;
+    final current = controller.value;
+    if (proxy == null || current == null) return false;
+
+    final wasReady = _ready;
+    final position = _sourceStart + current.value.position;
+    final ({Uri url, Duration start}) cut;
+    if (wasReady) handlePropertyChange('paused-for-cache', true);
+    try {
+      // The old source keeps playing until the new address is known.
+      cut = await proxy.startAt(target, after: wasReady && target > position ? position : null);
+    } catch (e) {
+      appLogger.w('TizenPlayer: cannot start this file at another time', error: e);
+      if (e is FormatException) {
+        _seeksByReopening = false;
+        _cannotReopen = true;
+      }
+      if (wasReady && !stale()) handlePropertyChange('paused-for-cache', false);
+      return false;
+    }
+    if (stale()) return false;
+
+    _ready = false;
+    var landed = true;
+    try {
+      try {
+        await _openAgain('${cut.url}', cut.start);
+      } catch (e) {
+        if (stale()) return false;
+        appLogger.w('TizenPlayer: the TV did not open the file from ${cut.start.inMilliseconds}ms', error: e);
+        landed = false;
+        _seeksByReopening = false;
+        _cannotReopen = true;
+        await _openAgain('${proxy.url}', Duration.zero);
+      }
+      if (stale()) return false;
+      if (wasReady) {
+        await controller.value?.setVolume(_volume / 100);
+        if (_wantsPlaying) await controller.value?.play();
+        if (_rate != 1) await setRate(_rate);
+      }
+    } catch (e) {
+      if (!stale()) {
+        handlePropertyChange('paused-for-cache', false);
+        _fail('$e');
+      }
+      return false;
+    }
+    if (stale()) return false;
+    if (wasReady) {
+      _lastPlaying = null;
+      _lastBuffering = null;
+      _ready = true;
+      handlePropertyChange('paused-for-cache', false);
+    }
+    return landed;
+  }
+
+  Future<void> _openAgain(String address, Duration start) async {
+    final generation = _generation;
+    await _closeSource(keepProxy: true);
+    if (disposed || generation != _generation) return;
+    // Closing the source meanwhile would leave this waiting for good.
+    final next = await _initialize(address, const {}).timeout(_reopenTimeout);
+    if (disposed || generation != _generation) return;
+    _sourceStart = start;
+    _listenTo(next);
+    for (final track in [_chosenAudio, _chosenText].nonNulls) {
+      await _select(next, track);
+    }
+  }
+
+  /// The open source, once a seek that is replacing it has finished.
+  Future<tizen.VideoPlayerController?> _settledSource() async {
+    final generation = _generation;
+    while (_reopening != null) {
+      await _reopening;
+      // Let the seek that started it clear it.
+      await Future<void>.delayed(Duration.zero);
+    }
+    return generation == _generation ? controller.value : null;
+  }
+
+  /// Whether the TV took the track.
+  Future<bool> _select(tizen.VideoPlayerController source, tizen.Track track) async {
+    try {
+      final selected = await source.setTrackSelection(track);
+      appLogger.i('TizenPlayer: ${track.trackType.name} track ${track.trackId} selected=$selected');
+      return selected;
+    } on PlatformException catch (e) {
+      appLogger.w('TizenPlayer: ${track.trackType.name} track ${track.trackId} refused', error: e);
+      return false;
+    }
   }
 
   void _fail(String message) {
@@ -242,9 +425,21 @@ class PlayerTizen extends PlayerBase {
     }
     if (!_ready || !value.isInitialized) return;
 
-    handlePropertyChange('time-pos', value.position.inMilliseconds / 1000);
+    final position = _sourceStart + value.position;
+    final last = _lastPosition;
+    if (last != null && position + _restartMargin < last) {
+      // The plugin reopens the source when the app returns from the background
+      // and then seeks, which these files refuse: they start over.
+      appLogger.w('TizenPlayer: the source started over, going back to ${last.inMilliseconds}ms');
+      unawaited(_seekSource(last));
+      return;
+    }
+    // A seek of the TV's own is reported from its target on.
+    if (_reopening == null && _seeksInFlight == 0) _lastPosition = position;
+    handlePropertyChange('time-pos', position.inMilliseconds / 1000);
     final duration = value.duration.end;
-    if (duration > Duration.zero && duration != state.duration) {
+    // A source that starts later in the file does not tell the file's length.
+    if (_sourceStart == Duration.zero && duration > Duration.zero && duration != state.duration) {
       handlePropertyChange('duration', duration.inMilliseconds / 1000);
     }
     if (value.isPlaying != _lastPlaying) {
@@ -269,14 +464,18 @@ class PlayerTizen extends PlayerBase {
     try {
       audio = await source.audioTracks ?? const [];
     } catch (e) {
-      appLogger.d('TizenPlayer: no audio track list', error: e);
+      appLogger.w('TizenPlayer: no audio track list', error: e);
     }
     try {
       text = await source.textTracks ?? const [];
     } catch (e) {
-      appLogger.d('TizenPlayer: no text track list', error: e);
+      appLogger.w('TizenPlayer: no text track list', error: e);
     }
     if (disposed || controller.value != source) return;
+    appLogger.i(
+      'TizenPlayer: tracks audio=${[for (final t in audio) '${t.trackId}:${t.language}/${t.channel}ch']} '
+      'text=${[for (final t in text) '${t.trackId}:${t.language}']} external=${externalSubtitles.length}',
+    );
 
     _trackList = [
       for (final (index, track) in audio.indexed)
@@ -297,11 +496,13 @@ class PlayerTizen extends PlayerBase {
 
   @override
   Future<void> play() async {
+    _wantsPlaying = true;
     await controller.value?.play();
   }
 
   @override
   Future<void> pause() async {
+    _wantsPlaying = false;
     await controller.value?.pause();
   }
 
@@ -315,15 +516,13 @@ class PlayerTizen extends PlayerBase {
 
   @override
   Future<void> seek(Duration position) async {
-    final source = controller.value;
-    if (source == null) return;
+    if (controller.value == null && _reopening == null) return;
     try {
-      await runSeek(position, () => source.seekTo(sourcePositionFor(position)).timeout(seekTimeout));
-    } on PlatformException catch (e) {
+      await runSeek(position, () async {
+        if (!await _seekSource(sourcePositionFor(position))) throw const _SeekRefused();
+      });
+    } on _SeekRefused {
       // runSeek has already put the playhead back.
-      appLogger.w('TizenPlayer: seek refused', error: e);
-    } on TimeoutException catch (e) {
-      appLogger.w('TizenPlayer: seek never finished', error: e);
     }
   }
 
@@ -358,19 +557,22 @@ class PlayerTizen extends PlayerBase {
   @override
   Future<void> selectAudioTrack(AudioTrack track) async {
     final id = int.tryParse(track.id);
-    final source = controller.value;
+    final source = await _settledSource();
     if (source == null || id == null) return;
-    final selected = await source.setTrackSelection(tizen.Track(trackId: id, trackType: tizen.TrackType.audio));
-    if (selected && !disposed) handlePropertyChange('aid', track.id);
+    final choice = tizen.Track(trackId: id, trackType: tizen.TrackType.audio);
+    if (!await _select(source, choice) || disposed) return;
+    _chosenAudio = choice;
+    handlePropertyChange('aid', track.id);
   }
 
   @override
   Future<void> selectSubtitleTrack(SubtitleTrack track) async {
-    final source = controller.value;
+    final source = await _settledSource();
     if (source == null) return;
     final id = track.id;
     _subtitleId = id;
     _cues = const [];
+    _chosenText = null;
     subtitleText.value = '';
 
     final entry = _trackList.firstWhereOrNull((t) => t['type'] == 'sub' && t['id'] == id);
@@ -381,8 +583,9 @@ class PlayerTizen extends PlayerBase {
       try {
         final cues = _cueCache[uri] ??= parseSubtitleCues(await _readText(uri));
         // Another selection or another file may have arrived meanwhile.
-        if (disposed || controller.value != source || _subtitleId != id) return;
+        if (disposed || _trackList.isEmpty || _subtitleId != id) return;
         _cues = cues;
+        appLogger.i('TizenPlayer: subtitle file with ${cues.length} lines loaded');
         _updateSubtitleText();
       } catch (e) {
         appLogger.w('TizenPlayer: could not load a subtitle file', error: e);
@@ -390,7 +593,8 @@ class PlayerTizen extends PlayerBase {
       return;
     }
     if (embeddedId != null) {
-      await source.setTrackSelection(tizen.Track(trackId: embeddedId, trackType: tizen.TrackType.text));
+      final choice = tizen.Track(trackId: embeddedId, trackType: tizen.TrackType.text);
+      if (await _select(source, choice)) _chosenText = choice;
     }
     if (!disposed) handlePropertyChange('sid', id);
   }
@@ -415,7 +619,7 @@ class PlayerTizen extends PlayerBase {
       // The TV reports embedded cues as they come; sidecar cues are looked up.
       text = int.tryParse(_subtitleId) != null
           ? value.caption.text
-          : subtitleTextAt(_cues, value.position - _subtitleDelay);
+          : subtitleTextAt(_cues, _sourceStart + value.position - _subtitleDelay);
     }
     subtitleText.value = text;
   }
@@ -473,6 +677,14 @@ class PlayerTizen extends PlayerBase {
     _lastCompleted = false;
     _failed = false;
     _ready = false;
+    _seeksByReopening = false;
+    _cannotReopen = false;
+    _sourceStart = Duration.zero;
+    _lastPosition = null;
+    _reopenTarget = null;
+    _reopening = null;
+    _chosenAudio = null;
+    _chosenText = null;
     await _closeSource();
   }
 
@@ -483,4 +695,9 @@ class PlayerTizen extends PlayerBase {
     await _release();
     await super.dispose(preserveDisplayMode: preserveDisplayMode);
   }
+}
+
+/// Tells [PlayerBase.runSeek] that the playhead did not move.
+class _SeekRefused implements Exception {
+  const _SeekRefused();
 }
