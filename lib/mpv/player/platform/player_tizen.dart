@@ -12,6 +12,7 @@ import '../../../utils/platform_http_client_io.dart';
 import '../../models.dart';
 import '../player_base.dart';
 import 'subtitle_cues.dart';
+import 'tizen_stream_proxy.dart';
 
 /// Samsung Tizen TV backend on the TV's own media player, through Samsung's
 /// `video_player_videohole` plugin. Video is decoded onto a hardware plane
@@ -25,7 +26,11 @@ import 'subtitle_cues.dart';
 /// filters; only Cookie and User-Agent request headers; subtitles are drawn as
 /// plain text, and image-based subtitle tracks are not drawn at all.
 class PlayerTizen extends PlayerBase {
-  PlayerTizen({this.audioOnly = false});
+  PlayerTizen({this.audioOnly = false, this.useStreamProxy = true});
+
+  /// Whether files are opened through [TizenStreamProxy].
+  final bool useStreamProxy;
+  TizenStreamProxy? _proxy;
 
   /// How long to wait before each further try at a resume point the TV refused.
   static const _resumeRetryDelays = [Duration(milliseconds: 500), Duration(seconds: 1), Duration(seconds: 2)];
@@ -112,16 +117,12 @@ class PlayerTizen extends PlayerBase {
     setSeekable(false);
     handlePropertyChange('paused-for-cache', true);
 
-    final next = tizen.VideoPlayerController.network(media.uri, httpHeaders: media.headers ?? const {});
-    void listener() {
-      if (!stale()) _onValue(next);
-    }
-
     try {
-      controller.value = next;
-      next.addListener(listener);
-      await next.initialize();
-      if (stale()) return;
+      final next = await _openSource(media, isLive: isLive, stale: stale);
+      if (next == null || stale()) return;
+      next.addListener(() {
+        if (!stale()) _onValue(next);
+      });
 
       handlePlayerEvent('file-loaded', null);
       final duration = next.value.duration.end;
@@ -155,6 +156,63 @@ class PlayerTizen extends PlayerBase {
       handlePropertyChange('paused-for-cache', false);
       _fail('$error');
     }
+  }
+
+  /// The initialized controller for [media], or null once another open or a
+  /// stop has taken over.
+  Future<tizen.VideoPlayerController?> _openSource(
+    Media media, {
+    required bool isLive,
+    required bool Function() stale,
+  }) async {
+    final uri = Uri.tryParse(media.uri);
+    // Playlists name further addresses, which the proxy does not rewrite.
+    final proxied =
+        useStreamProxy &&
+        !isLive &&
+        uri != null &&
+        (uri.isScheme('http') || uri.isScheme('https')) &&
+        !uri.path.endsWith('.m3u8') &&
+        !uri.path.endsWith('.mpd');
+
+    Future<tizen.VideoPlayerController> initialize(String address, Map<String, String> headers) async {
+      final next = tizen.VideoPlayerController.network(address, httpHeaders: headers);
+      controller.value = next;
+      await next.initialize();
+      return next;
+    }
+
+    if (proxied) {
+      try {
+        final proxy = await TizenStreamProxy.start(uri, media.headers ?? const {});
+        if (stale()) {
+          await proxy.close();
+          return null;
+        }
+        _proxy = proxy;
+        // The headers go to the server, from the proxy.
+        return await initialize('${proxy.url}', const {});
+      } catch (e) {
+        if (stale()) return null;
+        appLogger.w('TizenPlayer: could not open through the proxy, opening directly', error: e.runtimeType);
+        await _closeSource();
+        if (stale()) return null;
+      }
+    }
+    return initialize(media.uri, media.headers ?? const {});
+  }
+
+  Future<void> _closeSource() async {
+    final previous = controller.value;
+    final proxy = _proxy;
+    controller.value = null;
+    _proxy = null;
+    try {
+      await previous?.dispose();
+    } catch (e) {
+      appLogger.w('TizenPlayer: releasing the previous source failed', error: e);
+    }
+    await proxy?.close();
   }
 
   /// Whether the TV took the seek.
@@ -404,8 +462,6 @@ class PlayerTizen extends PlayerBase {
   Future<void> configureSubtitleFonts() async {}
 
   Future<void> _release() async {
-    final previous = controller.value;
-    controller.value = null;
     _trackList = const [];
     _subtitleId = SubtitleTrack.off.id;
     _cues = const [];
@@ -417,12 +473,7 @@ class PlayerTizen extends PlayerBase {
     _lastCompleted = false;
     _failed = false;
     _ready = false;
-    if (previous == null) return;
-    try {
-      await previous.dispose();
-    } catch (e) {
-      appLogger.w('TizenPlayer: releasing the previous source failed', error: e);
-    }
+    await _closeSource();
   }
 
   @override

@@ -105,7 +105,7 @@ void main() {
   setUp(() {
     platform = _FakeTizenPlatform();
     VideoPlayerPlatform.instance = platform;
-    player = PlayerTizen();
+    player = PlayerTizen(useStreamProxy: false);
   });
 
   tearDown(() => player.dispose());
@@ -182,6 +182,19 @@ void main() {
     expect(player.state.position, Duration.zero);
     await player.seek(const Duration(seconds: 20));
     expect(player.state.position, const Duration(seconds: 20));
+  });
+
+  test('a file is opened through the loopback proxy, a playlist directly', () async {
+    final proxied = PlayerTizen();
+    addTearDown(proxied.dispose);
+
+    await proxied.open(Media('https://example.invalid/a.mkv'));
+    expect(platform.calls.first, startsWith('create http://127.0.0.1:'));
+    expect(platform.calls.first, endsWith('/a.mkv'));
+
+    platform.calls.clear();
+    await proxied.open(Media('https://example.invalid/start.m3u8'));
+    expect(platform.calls, contains('create https://example.invalid/start.m3u8'));
   });
 
   test('selecting tracks reaches the TV player', () async {
