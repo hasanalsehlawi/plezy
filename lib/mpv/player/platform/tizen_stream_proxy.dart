@@ -9,6 +9,13 @@ import 'package:http/http.dart' as http;
 import '../../../utils/app_logger.dart';
 import '../../../utils/platform_http_client_io.dart';
 import 'matroska_index.dart';
+import 'tizen_read_ahead.dart';
+
+/// An address at which a file starts at [start], and the length of the whole
+/// file; zero when that is unknown.
+typedef TizenCut = ({Uri url, Duration start, Duration duration});
+
+typedef _Cut = ({Uint8List head, MatroskaIndex index, MatroskaCluster cluster});
 
 /// Hands one media file to the TV's player over the loopback interface.
 ///
@@ -23,7 +30,8 @@ import 'matroska_index.dart';
 /// begins at the wanted time.
 ///
 /// A connection the server drops is picked up where it broke off, so that a
-/// long pause does not reach the player as the end of the file.
+/// long pause does not reach the player as the end of the file. What the player
+/// is about to need is fetched ahead ([TizenReadAhead]).
 class TizenStreamProxy {
   TizenStreamProxy._(this._server, this._client, this._upstream, this._headers, this.url);
 
@@ -44,6 +52,10 @@ class TizenStreamProxy {
 
   static const _maxRetries = 5;
 
+  /// A request this close to the file's end looks something up there, and is
+  /// not where playback goes on.
+  static const _tail = 4 << 20;
+
   static const _relayed = {
     'content-type': 'Content-Type',
     'content-length': 'Content-Length',
@@ -59,9 +71,12 @@ class TizenStreamProxy {
   Future<MatroskaIndex>? _index;
   int? _fileSize;
 
-  /// The cut [startAt] made last, and the path it is served under.
-  ({String path, MatroskaIndex index, MatroskaCluster cluster})? _cut;
+  /// The cuts [startAt] made last, by the path they are served under. Quick
+  /// skips ask for the next one before the last is opened.
+  final Map<String, _Cut> _served = {};
   int _cuts = 0;
+
+  TizenReadAhead? _readAhead;
 
   static Future<TizenStreamProxy> start(Uri upstream, Map<String, String> headers, {http.Client? client}) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -81,22 +96,56 @@ class TizenStreamProxy {
   /// answered with a start at or before it.
   ///
   /// Throws when the file is not Matroska or the server does not serve ranges.
-  Future<({Uri url, Duration start})> startAt(Duration target, {Duration? after}) async {
+  Future<TizenCut> startAt(Duration target, {Duration? after}) async {
     final index = await (_index ??= _loadIndex());
+    // Start fetching where the player will: by the time it asks, it is there.
+    if (index.offsetFor(target, after: after) case final offset?) _aheadFrom(offset);
     final cluster = await index.locate(target, after: after);
+    _aheadFrom(cluster.offset);
     final cut = url.replace(pathSegments: [url.pathSegments.first, '${++_cuts}', url.pathSegments.last]);
-    _cut = (path: cut.path, index: index, cluster: cluster);
+    _served[cut.path] = (head: index.headFor(cluster), index: index, cluster: cluster);
+    if (_served.length > 4) _served.remove(_served.keys.first);
     appLogger.i(
       'TizenStreamProxy: start for ${target.inMilliseconds}ms is '
       '${cluster.time.inMilliseconds}ms at byte ${cluster.offset}',
     );
-    return (url: cut, start: cluster.time);
+    return (url: cut, start: cluster.time, duration: index.duration);
+  }
+
+  /// Looks up now what the first [startAt] needs.
+  Future<void> prepare() async => await (_index ??= _loadIndex());
+
+  /// Fetches from [offset] on, unless that is under way already. [first] is an
+  /// answer that delivers it.
+  TizenReadAhead _aheadFrom(int offset, {http.StreamedResponse? first}) {
+    final current = _readAhead;
+    if (first == null && current != null && current.covers(offset)) return current;
+    current?.close();
+    return _readAhead = TizenReadAhead(offset, _bytes(offset, _fileSize!, first: first));
+  }
+
+  /// The file's bytes from [start] up to [end], out of what was fetched ahead
+  /// as far as possible.
+  Stream<List<int>> _content(int start, int end) async* {
+    var at = start;
+    final ahead = _readAhead;
+    if (ahead != null && ahead.covers(at)) {
+      try {
+        await for (final chunk in ahead.read(at, end)) {
+          at += chunk.length;
+          yield chunk;
+        }
+      } catch (e) {
+        if (_closed) return;
+        appLogger.w('TizenStreamProxy: fetching ahead failed', error: e.runtimeType);
+      }
+    }
+    if (at < end && !_closed) yield* _bytes(at, end);
   }
 
   Future<MatroskaIndex> _loadIndex() async {
     try {
-      await _read(0, 1);
-      final index = await MatroskaIndex.load(_read, _fileSize!);
+      final index = await MatroskaIndex.load(_read, () => _fileSize!);
       appLogger.i('TizenStreamProxy: Matroska ${index.summary}');
       return index;
     } catch (e) {
@@ -114,7 +163,7 @@ class TizenStreamProxy {
 
   Future<Uint8List> _read(int start, int length) async {
     final data = BytesBuilder(copy: false);
-    await for (final chunk in _bytes(start, start + length)) {
+    await for (final chunk in _content(start, start + length)) {
       data.add(chunk);
     }
     return data.takeBytes();
@@ -166,18 +215,18 @@ class TizenStreamProxy {
     final response = request.response;
     // The player drops connections whenever it seeks.
     unawaited(response.done.then<void>((_) {}, onError: (_) {}));
-    final cut = _cut;
+    final cut = _served[request.uri.path];
     var answered = false;
     try {
-      final known = request.uri.path == url.path || (cut != null && request.uri.path == cut.path);
+      final known = request.uri.path == url.path || cut != null;
       if (!known || (request.method != 'GET' && request.method != 'HEAD')) {
         response.statusCode = HttpStatus.notFound;
         await response.close();
         return;
       }
-      if (cut != null && request.uri.path == cut.path) {
+      if (cut != null) {
         answered = true;
-        await _serveCut(request, cut.index, cut.cluster);
+        await _serveCut(request, cut);
         return;
       }
       final range = request.headers.value(HttpHeaders.rangeHeader);
@@ -216,7 +265,18 @@ class TizenStreamProxy {
       if (request.method == 'HEAD') {
         unawaited(answer.stream.listen(null).cancel());
       } else {
-        await response.addStream(served == null ? answer.stream : _bytes(start, end, first: answer));
+        if (served == null) {
+          await response.addStream(answer.stream);
+        } else if (end == _fileSize && end - start > _tail) {
+          if (_readAhead?.covers(start) ?? false) {
+            unawaited(answer.stream.listen(null).cancel());
+          } else {
+            _aheadFrom(start, first: answer);
+          }
+          await response.addStream(_content(start, end));
+        } else {
+          await response.addStream(_bytes(start, end, first: answer));
+        }
       }
       await response.close();
     } catch (e) {
@@ -239,11 +299,11 @@ class TizenStreamProxy {
     appLogger.i('TizenStreamProxy: ${request.method} range=$range -> $outcome');
   }
 
-  /// Serves [index]'s header followed by the file from [cluster] on, moved to
-  /// start at zero.
-  Future<void> _serveCut(HttpRequest request, MatroskaIndex index, MatroskaCluster cluster) async {
+  /// Serves the head for the cut followed by the file from its cluster on,
+  /// moved to start at zero.
+  Future<void> _serveCut(HttpRequest request, _Cut cut) async {
     final response = request.response;
-    final prefix = index.prefix;
+    final (head: prefix, :index, :cluster) = cut;
     final length = prefix.length + index.end - cluster.offset;
     final range = RegExp(
       r'^bytes=(\d+)-(\d*)$',
@@ -264,12 +324,11 @@ class TizenStreamProxy {
     header('Accept-Ranges', 'bytes');
     if (range != null) header('Content-Range', 'bytes $from-${to - 1}/$length');
     _log(request, 'cut ${response.statusCode}, bytes $from-${to - 1}/$length');
-    if (request.method != 'HEAD') await response.addStream(_cutBytes(index, cluster, from, to));
+    if (request.method != 'HEAD') await response.addStream(_cutBytes(prefix, index, cluster, from, to));
     await response.close();
   }
 
-  Stream<List<int>> _cutBytes(MatroskaIndex index, MatroskaCluster cluster, int from, int to) async* {
-    final prefix = index.prefix;
+  Stream<List<int>> _cutBytes(Uint8List prefix, MatroskaIndex index, MatroskaCluster cluster, int from, int to) async* {
     if (from < prefix.length) yield Uint8List.sublistView(prefix, from, min<int>(to, prefix.length));
     if (to <= prefix.length) return;
     // Clusters can only be moved from a cluster's start on, so begin at the
@@ -290,7 +349,9 @@ class TizenStreamProxy {
       return part;
     }
 
-    await for (final chunk in _bytes(start, index.end)) {
+    // A seek of the player's own; a look at a few bytes is not worth moving for.
+    if (left > _tail) _aheadFrom(start);
+    await for (final chunk in _content(start, index.end)) {
       final part = take(rebaser.convert(chunk));
       if (part.isNotEmpty) yield part;
       if (left <= 0) return;
@@ -301,6 +362,7 @@ class TizenStreamProxy {
 
   Future<void> close() async {
     _closed = true;
+    _readAhead?.close();
     await _server.close(force: true);
     _client.close();
   }
