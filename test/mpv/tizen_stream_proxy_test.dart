@@ -150,6 +150,52 @@ void main() {
       expect(requests, containsAllInOrder(['bytes=0-', 'bytes=50000-${file.length - 1}']));
     });
 
+    test('a cut tells its own length and carries its index in front', () async {
+      final proxy = await open(matroskaFile());
+      final cut = await proxy.startAt(const Duration(seconds: 200));
+      expect(cut.duration, const Duration(minutes: 10));
+      final (_, body) = await fetch(cut.url);
+      final again = await serveFile(Uint8List.fromList(body));
+      addTearDown(() => again.close(force: true));
+
+      final reread = await TizenStreamProxy.start(
+        Uri.parse('http://127.0.0.1:${again.port}/cut.mkv'),
+        const {},
+        client: IOClient(HttpClient()),
+      );
+      addTearDown(reread.close);
+      final part = await reread.startAt(const Duration(seconds: 105));
+
+      expect(part.duration, const Duration(seconds: 400));
+      expect(part.start, const Duration(seconds: 100));
+    });
+
+    test('a skip within what was fetched ahead asks the server nothing', () async {
+      final requests = <String>[];
+      final proxy = await open(matroskaFile(clusterSize: 200000), requests: requests);
+      await fetch((await proxy.startAt(const Duration(seconds: 100))).url);
+      requests.clear();
+
+      final cut = await proxy.startAt(const Duration(seconds: 400));
+      final (response, body) = await fetch(cut.url);
+
+      expect(body, hasLength(response.contentLength));
+      expect(requests, isEmpty);
+    });
+
+    test('quick skips leave every address usable', () async {
+      final proxy = await open(matroskaFile());
+      final cuts = await Future.wait([
+        for (final s in [100, 200, 300]) proxy.startAt(Duration(seconds: s)),
+      ]);
+
+      for (final cut in cuts) {
+        final (response, body) = await fetch(cut.url);
+        expect(response.statusCode, 200);
+        expect(body, hasLength(response.contentLength));
+      }
+    });
+
     test('another format is refused', () async {
       final proxy = await open(Uint8List(5000));
 

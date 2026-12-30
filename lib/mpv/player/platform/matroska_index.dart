@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:typed_data';
 
 /// Reads [length] bytes at [start]; fewer when the file ends first.
@@ -92,24 +93,29 @@ double _float(Uint8List data, _Element element) {
 /// Where things are in a Matroska or WebM file, read with a few small range
 /// requests. It finds the cluster to start from for a given time, so that a
 /// player that cannot seek in the file can be handed a stream that begins
-/// there: [prefix], then the file from that cluster on, passed through a
-/// [MatroskaRebaser].
+/// there: [headFor] the cluster, then the file from that cluster on, passed
+/// through a [MatroskaRebaser].
 class MatroskaIndex {
   MatroskaIndex._(
     this._read, {
-    required this.prefix,
+    required this._ebml,
+    required this._info,
+    required this._tracks,
+    required this._videoTrack,
     required this.end,
     required this.summary,
     required this._firstCluster,
     required this._scale,
-    required this._duration,
+    required this.duration,
     required this._cues,
   });
 
   final RangeReader _read;
 
-  /// The EBML header and a segment holding only the file's info and tracks.
-  final Uint8List prefix;
+  final Uint8List _ebml;
+  final Uint8List _info;
+  final Uint8List _tracks;
+  final int _videoTrack;
 
   /// Where the clusters end; the elements behind them describe the original
   /// layout.
@@ -120,15 +126,19 @@ class MatroskaIndex {
 
   final int _firstCluster;
   final int _scale;
-  final Duration _duration;
+
+  /// The length of the whole file; zero when it does not say.
+  final Duration duration;
   final List<({int ticks, int offset})> _cues;
 
   static const _headLength = 256 * 1024;
   static const _maxElement = 32 * 1024 * 1024;
 
-  /// Throws a [FormatException] when the file is not one this can read.
-  static Future<MatroskaIndex> load(RangeReader read, int fileSize) async {
+  /// Throws a [FormatException] when the file is not one this can read. Its
+  /// [size] is asked for only after a first read.
+  static Future<MatroskaIndex> load(RangeReader read, int Function() size) async {
     var window = await read(0, _headLength);
+    final fileSize = size();
     var windowStart = 0;
 
     final ebml = _readHeader(window, 0);
@@ -253,15 +263,14 @@ class MatroskaIndex {
     // Without cues nothing tells how far the clusters reach.
     if (cues.isEmpty) end = fileSize;
 
-    final head = BytesBuilder()
-      ..add(await read(0, ebml.payload + ebml.size!))
-      // A segment of unknown size.
-      ..add(const [0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
-      ..add(info)
-      ..add(tracks);
+    final ebmlLength = ebml.payload + ebml.size!;
+    final front = windowStart == 0 && window.length >= ebmlLength ? window : await read(0, ebmlLength);
     return MatroskaIndex._(
       read,
-      prefix: head.takeBytes(),
+      ebml: Uint8List.fromList(Uint8List.sublistView(front, 0, ebmlLength)),
+      info: info,
+      tracks: tracks,
+      videoTrack: videoTrack ?? 1,
       end: end,
       summary:
           'size=$fileSize firstCluster=$firstCluster '
@@ -298,11 +307,86 @@ class MatroskaIndex {
 
   static Duration _toDuration(num ticks, int scale) => Duration(microseconds: (ticks * scale / 1000).round());
 
-  /// The cluster to start from for [target]: the last one at or before it.
-  /// With [after], a target ahead of that point never lands back on or before
-  /// it, so skipping forward always makes progress.
-  Future<MatroskaCluster> locate(Duration target, {Duration? after}) async {
-    if (_cues.isEmpty) return _search(target);
+  /// What goes in front of the clusters from [cluster] on: a segment with the
+  /// file's info and tracks, and its index ahead of the clusters, where a
+  /// player finds it without looking for it at the end. Times and places in it
+  /// are those of the cut stream.
+  Uint8List headFor(MatroskaCluster cluster) {
+    final info = Uint8List.fromList(_info);
+    for (final child in _children(info, _readHeader(info, 0)!.payload, info.length)) {
+      if (child.id == _Id.crc32) info[child.start] = _Id.voidElement;
+      if (child.id != _Id.duration) continue;
+      final left = max<double>(0, _float(info, child) - cluster.ticks);
+      final view = ByteData.sublistView(info, child.payload, child.payload + child.size!);
+      if (child.size == 4) view.setFloat32(0, left);
+      if (child.size == 8) view.setFloat64(0, left);
+    }
+
+    // Every number has a fixed width, so the lengths are known before the
+    // places that depend on them.
+    Uint8List cues(int clustersAt) => _master(_Id.cues, [
+      for (final cue in _cues)
+        if (cue.offset >= cluster.offset)
+          _master(_Id.cuePoint, [
+            _number(_Id.cueTime, max<int>(0, cue.ticks - cluster.ticks)),
+            _master(_Id.cueTrackPositions, [
+              _number(_Id.cueTrack, _videoTrack),
+              _number(_Id.cueClusterPosition, clustersAt + cue.offset - cluster.offset),
+            ]),
+          ]),
+    ]);
+    Uint8List seekHead(List<(int, int)> entries) => _master(_Id.seekHead, [
+      for (final (id, position) in entries)
+        _master(_Id.seek, [_number(_Id.seekId, id, 4), _number(_Id.seekPosition, position)]),
+    ]);
+
+    final hasCues = _cues.any((cue) => cue.offset >= cluster.offset);
+    final infoAt = seekHead([(_Id.info, 0), (_Id.tracks, 0), if (hasCues) (_Id.cues, 0)]).length;
+    final tracksAt = infoAt + info.length;
+    final cuesAt = tracksAt + _tracks.length;
+    final clustersAt = cuesAt + (hasCues ? cues(0).length : 0);
+    return (BytesBuilder(copy: false)
+          ..add(_ebml)
+          ..add(_header(_Id.segment, clustersAt + end - cluster.offset))
+          ..add(seekHead([(_Id.info, infoAt), (_Id.tracks, tracksAt), if (hasCues) (_Id.cues, cuesAt)]))
+          ..add(info)
+          ..add(_tracks)
+          ..add(hasCues ? cues(clustersAt) : Uint8List(0)))
+        .toBytes();
+  }
+
+  static Uint8List _header(int id, int size) {
+    final idLength = (id.bitLength + 7) ~/ 8;
+    final data = Uint8List(idLength + 8);
+    for (var i = 0; i < idLength; i++) {
+      data[i] = id >> (8 * (idLength - 1 - i)) & 0xFF;
+    }
+    // An eight-byte size: a marker bit, then the number.
+    for (var i = 1; i < 8; i++) {
+      data[idLength + i] = size >> (8 * (7 - i)) & 0xFF;
+    }
+    data[idLength] = 1;
+    return data;
+  }
+
+  static Uint8List _master(int id, List<Uint8List> children) {
+    final payload = BytesBuilder(copy: false);
+    children.forEach(payload.add);
+    return (BytesBuilder(copy: false)
+          ..add(_header(id, payload.length))
+          ..add(payload.takeBytes()))
+        .takeBytes();
+  }
+
+  static Uint8List _number(int id, int value, [int length = 8]) => _master(id, [
+    Uint8List.fromList([for (var i = length - 1; i >= 0; i--) value >> (8 * i) & 0xFF]),
+  ]);
+
+  /// Where the index puts the start for [target]; null without an index.
+  int? offsetFor(Duration target, {Duration? after}) => _cueFor(target, after)?.offset;
+
+  ({int ticks, int offset})? _cueFor(Duration target, Duration? after) {
+    if (_cues.isEmpty) return null;
     var index = _cues.lastIndexWhere((cue) => _toDuration(cue.ticks, _scale) <= target);
     if (index < 0) index = 0;
     if (after != null && target > after) {
@@ -310,7 +394,16 @@ class MatroskaIndex {
         index++;
       }
     }
-    final offset = _cues[index].offset;
+    return _cues[index];
+  }
+
+  /// The cluster to start from for [target]: the last one at or before it.
+  /// With [after], a target ahead of that point never lands back on or before
+  /// it, so skipping forward always makes progress.
+  Future<MatroskaCluster> locate(Duration target, {Duration? after}) async {
+    final cue = _cueFor(target, after);
+    if (cue == null) return _search(target);
+    final offset = cue.offset;
     final cluster = _clusterIn(await _read(offset, 256), 0, offset);
     // An index that does not point at clusters is no index.
     return cluster ?? await _search(target);
@@ -330,7 +423,7 @@ class MatroskaIndex {
     var low = _clusterIn(await _read(_firstCluster, 256), 0, _firstCluster);
     if (low == null) throw const FormatException('unreadable first cluster');
     var highOffset = end;
-    var highTime = _duration > low.time ? _duration : null;
+    var highTime = duration > low.time ? duration : null;
     for (var step = 0; step < 16; step++) {
       final gap = target - low!.time;
       if (gap <= const Duration(seconds: 5) || highOffset - low.offset < 256 * 1024) break;

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plezy/mpv/mpv.dart';
 import 'package:plezy/mpv/player/platform/player_tizen.dart';
@@ -25,6 +26,9 @@ class _FakeTizenPlatform extends VideoPlayerPlatform {
 
   @override
   Future<void> init() async {}
+
+  @override
+  Future<void> setMixWithOthers(bool mixWithOthers) async {}
 
   @override
   Future<int?> create(DataSource dataSource) async {
@@ -110,6 +114,7 @@ void main() {
 
   setUp(() {
     platform = _FakeTizenPlatform();
+    PlayerTizen.debugForgetSeeks();
     VideoPlayerPlatform.instance = platform;
     player = PlayerTizen(useStreamProxy: false);
   });
@@ -231,8 +236,8 @@ void main() {
       await proxied.open(Media(address, start: const Duration(seconds: 304)));
 
       expect(await outcome.firstFrame, isTrue);
-      expect(opened(), [endsWith('/file.mkv'), endsWith('/1/file.mkv')]);
-      expect(platform.calls.where((call) => call.startsWith('seek ')), ['seek 304']);
+      expect(opened(), [endsWith('/1/file.mkv')]);
+      expect(platform.calls.where((call) => call.startsWith('seek ')), isEmpty);
       expect(platform.calls.last, isNot('pause'));
       platform.position = const Duration(seconds: 1);
       await Future<void>.delayed(const Duration(milliseconds: 700));
@@ -289,6 +294,114 @@ void main() {
       expect(opened().last, isNot(endsWith('/1/file.mkv')));
       expect(platform.calls, contains('play'));
       expect(proxied.state.position, Duration.zero);
+    });
+
+    test('resumes by opening it from the start when the TV rejects a cut stream', () async {
+      platform
+        ..failCuts = true
+        ..refuseSeeks = 0;
+
+      await proxied.open(Media(address, start: const Duration(seconds: 304)));
+
+      expect(opened(), [endsWith('/1/file.mkv'), isNot(endsWith('/1/file.mkv'))]);
+      expect(platform.calls, contains('seek 304'));
+      expect(proxied.state.position, const Duration(seconds: 304));
+    });
+
+    test('is not asked again in the next file once it refused', () async {
+      await proxied.open(Media(address, start: const Duration(seconds: 304)));
+      await proxied.seek(const Duration(seconds: 400));
+      expect(platform.calls, contains('seek 100'));
+      platform.calls.clear();
+
+      await proxied.open(Media(address, start: const Duration(seconds: 304)));
+      await proxied.seek(const Duration(seconds: 400));
+
+      expect(platform.calls.where((call) => call.startsWith('seek ')), isEmpty);
+      expect(opened(), hasLength(2));
+    });
+
+    test('seeks in a cut stream when the TV can, but not before its start', () async {
+      platform.refuseSeeks = 0;
+      await proxied.open(Media(address, start: const Duration(seconds: 300)));
+      platform.calls.clear();
+      platform.position = const Duration(seconds: 40);
+
+      await proxied.seek(const Duration(seconds: 340));
+      expect(platform.calls, ['seek 40']);
+      expect(proxied.state.position, const Duration(seconds: 340));
+
+      await proxied.seek(const Duration(seconds: 200));
+      expect(opened(), [endsWith('/2/file.mkv')]);
+    });
+
+    test('does not trust a seek that ends up elsewhere', () async {
+      platform.refuseSeeks = 0;
+      await proxied.open(Media(address, start: const Duration(seconds: 300)));
+      platform.calls.clear();
+      platform.position = Duration.zero;
+
+      await proxied.seek(const Duration(seconds: 400));
+
+      expect(opened(), [endsWith('/2/file.mkv')]);
+    });
+
+    test('is opened again when playback stands still', () async {
+      PlayerTizen.stallTimeout = const Duration(milliseconds: 1500);
+      addTearDown(() => PlayerTizen.stallTimeout = const Duration(seconds: 15));
+      platform.position = const Duration(seconds: 7);
+      await proxied.open(Media(address, start: const Duration(seconds: 300)));
+      platform.events[platform.lastId]!.add(
+        VideoEvent(eventType: VideoEventType.isPlayingStateUpdate, isPlaying: true),
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 4000));
+
+      expect(opened(), hasLength(greaterThan(1)));
+      expect(proxied.state.position.inSeconds, greaterThanOrEqualTo(300));
+    });
+
+    test('is opened again when it ends long before its end, and ends at its end', () async {
+      final completed = <bool>[];
+      // The plugin seeks to the end itself then, and nobody catches a refusal.
+      platform.refuseSeeks = 0;
+      await proxied.open(Media(address, start: const Duration(seconds: 300)));
+      final subscription = proxied.streams.completed.listen(completed.add);
+      addTearDown(subscription.cancel);
+
+      platform.events[platform.lastId]!.add(VideoEvent(eventType: VideoEventType.completed));
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      expect(opened(), hasLength(2));
+      expect(completed, isNot(contains(true)));
+
+      await proxied.seek(const Duration(seconds: 590));
+      platform.events[platform.lastId]!.add(VideoEvent(eventType: VideoEventType.completed));
+      await pumpEventQueue();
+      expect(completed, contains(true));
+    });
+
+    test('is closed in the background and goes on where it was', () async {
+      final binding = TestWidgetsFlutterBinding.instance;
+      void state(List<AppLifecycleState> states) => states.forEach(binding.handleAppLifecycleStateChanged);
+      addTearDown(() => state([AppLifecycleState.resumed]));
+      await proxied.open(Media(address, start: const Duration(seconds: 300)));
+      platform.position = const Duration(seconds: 24);
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      platform.calls.clear();
+
+      await proxied.pause();
+      state([AppLifecycleState.inactive, AppLifecycleState.hidden, AppLifecycleState.paused]);
+      await pumpEventQueue();
+      expect(platform.calls.last, startsWith('dispose '));
+      await proxied.play();
+      state([AppLifecycleState.hidden, AppLifecycleState.inactive, AppLifecycleState.resumed]);
+      platform.position = Duration.zero;
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+
+      expect(opened(), [endsWith('/2/file.mkv')]);
+      expect(platform.calls, contains('play'));
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      expect(proxied.state.position, const Duration(seconds: 320));
     });
 
     test('goes back to its place when the plugin restarts it', () async {

@@ -5,13 +5,16 @@ import 'dart:io' show File;
 import 'package:collection/collection.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
 import 'package:video_player_videohole/video_player.dart' as tizen;
+import 'package:video_player_videohole/video_player_platform_interface.dart' show VideoPlayerOptions;
 
 import '../../../utils/app_logger.dart';
 import '../../../utils/platform_http_client_io.dart';
 import '../../models.dart';
 import '../player_base.dart';
 import 'subtitle_cues.dart';
+import 'tizen_proxy_isolate.dart';
 import 'tizen_stream_proxy.dart';
 
 /// Samsung Tizen TV backend on the TV's own media player, through Samsung's
@@ -30,7 +33,7 @@ class PlayerTizen extends PlayerBase {
 
   /// Whether files are opened through [TizenStreamProxy].
   final bool useStreamProxy;
-  TizenStreamProxy? _proxy;
+  TizenProxyIsolate? _proxy;
 
   /// How long to wait before each further try at a resume point the TV refused.
   static const _resumeRetryDelays = [Duration(milliseconds: 500), Duration(seconds: 1), Duration(seconds: 2)];
@@ -49,6 +52,17 @@ class PlayerTizen extends PlayerBase {
   static const _restartMargin = Duration(seconds: 10);
 
   static const _reopenTimeout = Duration(seconds: 40);
+
+  /// How long the picture may stand still, while it should be moving, before
+  /// the source is opened again where it stopped.
+  @visibleForTesting
+  static Duration stallTimeout = const Duration(seconds: 15);
+
+  /// How often in a row a source that broke off is opened again.
+  static const _maxRecoveries = 3;
+
+  /// A source that ends this far from the file's end broke off.
+  static const _endMargin = Duration(seconds: 30);
 
   /// Used for music: nothing ever puts this player's video on screen.
   final bool audioOnly;
@@ -73,15 +87,49 @@ class PlayerTizen extends PlayerBase {
   /// reports before then would overwrite the one the open was asked for.
   bool _ready = false;
 
-  /// Set once the TV refused to seek in this file. Later seeks open the file
-  /// again at the wanted time instead ([_reopenAt]).
+  /// Set once the TV refused to seek in the open source. Later seeks open the
+  /// file again at the wanted time instead ([_reopenAt]).
   bool _seeksByReopening = false;
 
-  /// That did not work for this file either.
+  /// Whether the TV seeks in the streams the proxy cuts, which carry their
+  /// index up front; unknown until the first try. Asking again at every file
+  /// would only cost time.
+  static bool? _seeksInCuts;
+
+  @visibleForTesting
+  static void debugForgetSeeks() => _seeksInCuts = null;
+
+  /// Whether the open source is such a stream.
+  bool _isCut = false;
+
+  /// Whether the TV sought in it.
+  bool _soughtInCut = false;
+
+  /// This file cannot be cut, or the TV did not open it that way.
   bool _cannotReopen = false;
+
+  AppLifecycleListener? _lifecycle;
+
+  /// Where to go on once the app is back on screen; it holds no source while
+  /// it is not.
+  Duration? _suspendedAt;
+  bool _waking = false;
+
+  /// A source that broke off and is being replaced; what it still reports, such
+  /// as having ended, says nothing about the file.
+  tizen.VideoPlayerController? _broken;
+
+  Timer? _watchdog;
+  Duration? _watchedPosition;
+  final Stopwatch _still = Stopwatch();
+  int _recoveries = 0;
+  Duration _recoveredAt = Duration.zero;
 
   /// Where the open source starts in the file; not zero once it was reopened.
   Duration _sourceStart = Duration.zero;
+
+  /// The length of the file, once its index told.
+  Duration? _fileDuration;
 
   /// The position reported last, unless a seek came after it.
   Duration? _lastPosition;
@@ -152,18 +200,24 @@ class PlayerTizen extends PlayerBase {
 
     try {
       _wantsPlaying = play;
-      final first = await _openSource(media, isLive: isLive, stale: stale);
+      final resumes = media.start != null && sourceStart > Duration.zero;
+      final first = await _openSource(
+        media,
+        isLive: isLive,
+        startAt: resumes ? sourceStart : Duration.zero,
+        stale: stale,
+      );
       if (first == null || stale()) return;
       _listenTo(first);
 
       handlePlayerEvent('file-loaded', null);
-      final duration = first.value.duration.end;
+      final duration = _fileDuration ?? first.value.duration.end;
       handlePropertyChange('duration', duration.inMilliseconds / 1000);
       setSeekable(duration > Duration.zero);
       await _publishTracks(first, externalSubtitles ?? const []);
       if (stale()) return;
 
-      var resumePending = media.start != null && sourceStart > Duration.zero;
+      var resumePending = resumes && !_isCut;
       if (resumePending) resumePending = !await _seekSource(sourceStart);
       if (stale()) return;
 
@@ -184,13 +238,35 @@ class PlayerTizen extends PlayerBase {
       handlePropertyChange('paused-for-cache', false);
       handlePlayerEvent('playback-restart', null);
       _ready = true;
+      _watch();
       final source = controller.value;
       if (source != null) _onValue(source);
+      // Have the file's index at hand when the first skip comes.
+      if (!_isCut) unawaited(_prepareSeeks());
+      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.paused) _onLifecycle(AppLifecycleState.paused);
     } catch (error) {
       if (stale()) return;
       handlePropertyChange('paused-for-cache', false);
       _fail('$error');
     }
+  }
+
+  Future<void> _prepareSeeks() async {
+    final proxy = _proxy;
+    if (proxy == null || _cannotReopen) return;
+    try {
+      await proxy.prepare();
+    } on FormatException {
+      if (_proxy == proxy) _giveUpCuts();
+    } catch (_) {
+      // The first skip looks again.
+    }
+  }
+
+  /// Leaves seeking to the TV, which may take a seek another time.
+  void _giveUpCuts() {
+    _cannotReopen = true;
+    _seeksByReopening = false;
   }
 
   void _listenTo(tizen.VideoPlayerController source) {
@@ -200,7 +276,13 @@ class PlayerTizen extends PlayerBase {
   }
 
   Future<tizen.VideoPlayerController> _initialize(String address, Map<String, String> headers) async {
-    final next = tizen.VideoPlayerController.network(address, httpHeaders: headers);
+    final next = tizen.VideoPlayerController.network(
+      address,
+      httpHeaders: headers,
+      // The plugin would open the source again from the start and seek, once
+      // the app is back; [_onLifecycle] opens it where it was.
+      videoPlayerOptions: _proxy == null ? null : VideoPlayerOptions(allowBackgroundPlayback: true),
+    );
     controller.value = next;
     await next.initialize();
     return next;
@@ -211,6 +293,7 @@ class PlayerTizen extends PlayerBase {
   Future<tizen.VideoPlayerController?> _openSource(
     Media media, {
     required bool isLive,
+    required Duration startAt,
     required bool Function() stale,
   }) async {
     final uri = Uri.tryParse(media.uri);
@@ -225,12 +308,18 @@ class PlayerTizen extends PlayerBase {
 
     if (proxied) {
       try {
-        final proxy = await TizenStreamProxy.start(uri, media.headers ?? const {});
+        final proxy = await TizenProxyIsolate.start(uri, media.headers ?? const {});
         if (stale()) {
           await proxy.close();
           return null;
         }
         _proxy = proxy;
+        _lifecycle ??= AppLifecycleListener(onStateChange: _onLifecycle);
+        if (startAt > Duration.zero) {
+          final cut = await _openCut(proxy, startAt, stale: stale);
+          if (stale()) return null;
+          if (cut != null) return cut;
+        }
         // The headers go to the server, from the proxy.
         return await _initialize('${proxy.url}', const {});
       } catch (e) {
@@ -243,13 +332,52 @@ class PlayerTizen extends PlayerBase {
     return _initialize(media.uri, media.headers ?? const {});
   }
 
+  /// The file opened at [target] straight away, or null when that is not
+  /// possible: opening it from the start and going there takes twice as long.
+  Future<tizen.VideoPlayerController?> _openCut(
+    TizenProxyIsolate proxy,
+    Duration target, {
+    required bool Function() stale,
+  }) async {
+    final TizenCut cut;
+    try {
+      cut = await proxy.startAt(target).timeout(const Duration(seconds: 20));
+    } catch (e) {
+      appLogger.i('TizenPlayer: not opening at the resume point directly', error: e);
+      if (e is FormatException) _giveUpCuts();
+      return null;
+    }
+    if (stale()) return null;
+    try {
+      final source = await _initialize('${cut.url}', const {}).timeout(_reopenTimeout);
+      if (stale()) return null;
+      _tookCut(cut);
+      return source;
+    } catch (e) {
+      if (stale()) return null;
+      appLogger.w('TizenPlayer: the TV did not open the file from ${cut.start.inMilliseconds}ms', error: e);
+      _giveUpCuts();
+      await _closeSource(keepProxy: true);
+      return null;
+    }
+  }
+
+  void _tookCut(TizenCut cut) {
+    _isCut = true;
+    _soughtInCut = false;
+    _sourceStart = cut.start;
+    _seeksByReopening = _seeksInCuts == false;
+    if (cut.duration > Duration.zero) _fileDuration = cut.duration;
+  }
+
   Future<void> _closeSource({bool keepProxy = false}) async {
     final previous = controller.value;
     final proxy = keepProxy ? null : _proxy;
     controller.value = null;
     if (!keepProxy) _proxy = null;
     try {
-      await previous?.dispose();
+      // It waits for good when creating the source failed.
+      await previous?.dispose().timeout(const Duration(seconds: 10));
     } catch (e) {
       appLogger.w('TizenPlayer: releasing the previous source failed', error: e);
     }
@@ -260,7 +388,7 @@ class PlayerTizen extends PlayerBase {
   Future<bool> _trySeek(tizen.VideoPlayerController source, Duration position) async {
     _seeksInFlight++;
     try {
-      await source.seekTo(position).timeout(seekTimeout);
+      await source.seekTo(position - _sourceStart).timeout(seekTimeout);
       return true;
     } on PlatformException catch (e) {
       appLogger.w('TizenPlayer: seek to ${position.inMilliseconds}ms refused', error: e);
@@ -277,12 +405,19 @@ class PlayerTizen extends PlayerBase {
   /// refuses that, by opening the file again from there.
   Future<bool> _seekSource(Duration position) async {
     _lastPosition = null;
-    if (!_seeksByReopening) {
+    if (_suspendedAt != null) {
+      _suspendedAt = position;
+      return true;
+    }
+    // A cut stream does not reach back beyond its start.
+    if (!_seeksByReopening && _reopening == null && position >= _sourceStart) {
       final source = controller.value;
       if (source == null) return false;
-      if (await _trySeek(source, position)) return true;
+      if (await _seekHere(source, position)) return true;
       if (_proxy == null || _cannotReopen || controller.value != source) return false;
       _seeksByReopening = true;
+    } else if (_proxy == null || _cannotReopen) {
+      return false;
     }
     _reopenTarget = position;
     if (_reopening case final running?) return running;
@@ -295,17 +430,40 @@ class PlayerTizen extends PlayerBase {
     }
   }
 
+  Future<bool> _seekHere(tizen.VideoPlayerController source, Duration position) async {
+    var landed = await _trySeek(source, position);
+    if (landed && _isCut) _soughtInCut = true;
+    if (!_isCut || _seeksInCuts == true || controller.value != source) return landed;
+    if (landed) {
+      // The first time, do not take its word for it.
+      final at = await source.position;
+      // It tells no position before it has played.
+      if (at == null) return true;
+      landed = (_sourceStart + at - position).abs() < const Duration(seconds: 20);
+      if (controller.value != source) return landed;
+    }
+    _seeksInCuts = landed;
+    appLogger.i('TizenPlayer: the TV ${landed ? 'seeks' : 'does not seek'} in a stream with its index up front');
+    return landed;
+  }
+
   /// Serves the newest [_reopenTarget], and any that arrives while at it.
   Future<bool> _reopenUntilSettled() async {
     final generation = _generation;
     var landed = false;
     while (true) {
-      // Not while opening: there is only the resume point to wait for.
-      if (_ready || landed) await Future<void>.delayed(reopenDelay);
       final target = _reopenTarget;
       if (target == null || disposed || generation != _generation) return landed;
+      // Not while opening: there is only the resume point to wait for.
+      final settled = _ready || landed ? Future<void>.delayed(reopenDelay) : Future<void>.value();
+      final cut = _cutFor(target);
+      await settled;
+      if (_reopenTarget != target) continue;
+      final found = await cut;
+      if (_reopenTarget != target) continue;
+      if (disposed || generation != _generation) return landed;
       _reopenTarget = null;
-      landed = await _reopenAt(target, generation);
+      landed = found != null && await _reopenAt(found, generation);
       if (!landed) {
         _reopenTarget = null;
         return false;
@@ -314,42 +472,43 @@ class PlayerTizen extends PlayerBase {
     }
   }
 
-  Future<bool> _reopenAt(Duration target, int generation) async {
+  /// The old source keeps playing until the new address is known.
+  Future<TizenCut?> _cutFor(Duration target) async {
+    final generation = _generation;
+    final proxy = _proxy;
+    if (proxy == null) return null;
+    final current = controller.value;
+    final position = current == null ? null : _sourceStart + current.value.position;
+    try {
+      return await proxy.startAt(target, after: _ready && position != null && target > position ? position : null);
+    } catch (e) {
+      if (disposed || generation != _generation) return null;
+      appLogger.w('TizenPlayer: cannot start this file at another time', error: e);
+      if (e is FormatException) _giveUpCuts();
+      return null;
+    }
+  }
+
+  /// Opens the file again as [cut], or from its start with null.
+  Future<bool> _reopenAt(TizenCut? cut, int generation) async {
     bool stale() => disposed || generation != _generation;
     final proxy = _proxy;
-    final current = controller.value;
-    if (proxy == null || current == null) return false;
+    if (proxy == null) return false;
 
     final wasReady = _ready;
-    final position = _sourceStart + current.value.position;
-    final ({Uri url, Duration start}) cut;
+    final elapsed = Stopwatch()..start();
     if (wasReady) handlePropertyChange('paused-for-cache', true);
-    try {
-      // The old source keeps playing until the new address is known.
-      cut = await proxy.startAt(target, after: wasReady && target > position ? position : null);
-    } catch (e) {
-      appLogger.w('TizenPlayer: cannot start this file at another time', error: e);
-      if (e is FormatException) {
-        _seeksByReopening = false;
-        _cannotReopen = true;
-      }
-      if (wasReady && !stale()) handlePropertyChange('paused-for-cache', false);
-      return false;
-    }
-    if (stale()) return false;
-
     _ready = false;
-    var landed = true;
+    var landed = cut != null;
     try {
       try {
-        await _openAgain('${cut.url}', cut.start);
+        await _openAgain(cut);
       } catch (e) {
-        if (stale()) return false;
+        if (stale() || cut == null) rethrow;
         appLogger.w('TizenPlayer: the TV did not open the file from ${cut.start.inMilliseconds}ms', error: e);
         landed = false;
-        _seeksByReopening = false;
-        _cannotReopen = true;
-        await _openAgain('${proxy.url}', Duration.zero);
+        _giveUpCuts();
+        await _openAgain(null);
       }
       if (stale()) return false;
       if (wasReady) {
@@ -371,17 +530,26 @@ class PlayerTizen extends PlayerBase {
       _ready = true;
       handlePropertyChange('paused-for-cache', false);
     }
+    appLogger.i('TizenPlayer: opened again in ${elapsed.elapsedMilliseconds}ms');
     return landed;
   }
 
-  Future<void> _openAgain(String address, Duration start) async {
+  Future<void> _openAgain(TizenCut? cut) async {
     final generation = _generation;
     await _closeSource(keepProxy: true);
     if (disposed || generation != _generation) return;
+    final address = cut?.url ?? _proxy?.url;
+    if (address == null) return;
     // Closing the source meanwhile would leave this waiting for good.
-    final next = await _initialize(address, const {}).timeout(_reopenTimeout);
+    final next = await _initialize('$address', const {}).timeout(_reopenTimeout);
     if (disposed || generation != _generation) return;
-    _sourceStart = start;
+    if (cut == null) {
+      _isCut = false;
+      _sourceStart = Duration.zero;
+      _seeksByReopening = false;
+    } else {
+      _tookCut(cut);
+    }
     _listenTo(next);
     for (final track in [_chosenAudio, _chosenText].nonNulls) {
       await _select(next, track);
@@ -411,6 +579,109 @@ class PlayerTizen extends PlayerBase {
     }
   }
 
+  /// Opens a source that broke off again where it was. False when there is no
+  /// point in trying.
+  bool _recover(String reason) {
+    if (_proxy == null || _cannotReopen || _reopening != null || _seeksInFlight > 0) return false;
+    final at = _lastPosition ?? sourcePositionFor(state.position);
+    // Only a source that keeps breaking off at the same place is given up.
+    if ((at - _recoveredAt).abs() > const Duration(seconds: 30)) _recoveries = 0;
+    if (++_recoveries > _maxRecoveries) return false;
+    _recoveredAt = at;
+    appLogger.w('TizenPlayer: $reason, opening again at ${at.inMilliseconds}ms');
+    // It took a seek, and did not play on from there.
+    if (_isCut && _soughtInCut) _seeksInCuts = false;
+    _seeksByReopening = true;
+    _broken = controller.value;
+    unawaited(_reopenBroken(at));
+    return true;
+  }
+
+  Future<void> _reopenBroken(Duration at) async {
+    final generation = _generation;
+    final broken = _broken;
+    final reopened = await _seekSource(at);
+    if (disposed || generation != _generation) return;
+    if (_broken == broken) _broken = null;
+    if (reopened || controller.value != broken) return;
+    final value = broken?.value;
+    if (value == null || value.hasError || value.isCompleted) _fail(value?.errorDescription ?? 'Connection lost');
+  }
+
+  void _watch() {
+    _still.reset();
+    _watchedPosition = null;
+    _watchdog ??= Timer.periodic(const Duration(seconds: 1), (_) {
+      final value = controller.value?.value;
+      final position = value?.position;
+      final idle =
+          value == null || !_ready || !_wantsPlaying || !value.isPlaying || value.isCompleted || _reopening != null;
+      if (idle || position != _watchedPosition) {
+        _watchedPosition = position;
+        _still
+          ..reset()
+          ..start();
+      } else if (_still.elapsed >= stallTimeout) {
+        _still.reset();
+        _recover('playback stands still');
+      }
+    });
+  }
+
+  void _onLifecycle(AppLifecycleState state) {
+    if (disposed) return;
+    if (state == AppLifecycleState.paused) {
+      if (!_ready || _suspendedAt != null || _proxy == null) return;
+      // Another app may need the TV's decoder now.
+      final at = _reopenTarget ?? _lastPosition ?? sourcePositionFor(this.state.position);
+      appLogger.i('TizenPlayer: in the background, closed at ${at.inMilliseconds}ms');
+      _suspendedAt = at;
+      _reopenTarget = null;
+      unawaited(_closeSource(keepProxy: true));
+    } else if (state == AppLifecycleState.resumed && _suspendedAt != null) {
+      unawaited(_wake());
+    }
+  }
+
+  Future<void> _wake() async {
+    if (_waking) return;
+    _waking = true;
+    final generation = _generation;
+    bool stale() => disposed || generation != _generation;
+    handlePropertyChange('paused-for-cache', true);
+    try {
+      // The network is often not back yet when the TV wakes up.
+      for (var tries = 0; !stale(); tries++) {
+        final at = _suspendedAt;
+        if (at == null) return;
+        final cut = _cannotReopen ? null : await _cutFor(at);
+        if (stale()) return;
+        if (cut == null && !_cannotReopen && tries < 8) {
+          await Future<void>.delayed(const Duration(seconds: 2));
+          continue;
+        }
+        if (_suspendedAt != at) continue;
+        _suspendedAt = null;
+        final opening = _reopening = _reopenAt(cut, generation);
+        final landed = await opening;
+        if (stale()) return;
+        if (identical(_reopening, opening)) _reopening = null;
+        // A skip may have come in meanwhile.
+        final target = _reopenTarget;
+        _reopenTarget = null;
+        if (target != null) {
+          await _seekSource(target);
+        } else if (!landed && controller.value != null) {
+          // Files that cannot be cut are usually ones the TV can seek in.
+          await _trySeek(controller.value!, at);
+        }
+        return;
+      }
+    } finally {
+      _waking = false;
+    }
+  }
+
   void _fail(String message) {
     if (_failed) return;
     _failed = true;
@@ -418,8 +689,11 @@ class PlayerTizen extends PlayerBase {
   }
 
   void _onValue(tizen.VideoPlayerController source) {
+    if (source == _broken) return;
     final value = source.value;
     if (value.hasError) {
+      if (_ready && _recover('the TV reported an error (${value.errorDescription})')) return;
+      if (_reopening != null) return;
       _fail(value.errorDescription ?? 'Playback error');
       return;
     }
@@ -434,12 +708,17 @@ class PlayerTizen extends PlayerBase {
       unawaited(_seekSource(last));
       return;
     }
+    if (value.isCompleted && !_lastCompleted) {
+      // Not the timeline's length, which can span several files.
+      final length = _isCut ? _fileDuration : _fileDuration ?? value.duration.end;
+      if (length != null && position + _endMargin < length && _recover('the video ended early')) return;
+    }
     // A seek of the TV's own is reported from its target on.
     if (_reopening == null && _seeksInFlight == 0) _lastPosition = position;
     handlePropertyChange('time-pos', position.inMilliseconds / 1000);
     final duration = value.duration.end;
     // A source that starts later in the file does not tell the file's length.
-    if (_sourceStart == Duration.zero && duration > Duration.zero && duration != state.duration) {
+    if (!_isCut && _fileDuration == null && duration > Duration.zero && duration != state.duration) {
       handlePropertyChange('duration', duration.inMilliseconds / 1000);
     }
     if (value.isPlaying != _lastPlaying) {
@@ -516,7 +795,7 @@ class PlayerTizen extends PlayerBase {
 
   @override
   Future<void> seek(Duration position) async {
-    if (controller.value == null && _reopening == null) return;
+    if (controller.value == null && _reopening == null && _suspendedAt == null) return;
     try {
       await runSeek(position, () async {
         if (!await _seekSource(sourcePositionFor(position))) throw const _SeekRefused();
@@ -678,8 +957,16 @@ class PlayerTizen extends PlayerBase {
     _failed = false;
     _ready = false;
     _seeksByReopening = false;
+    _isCut = false;
     _cannotReopen = false;
     _sourceStart = Duration.zero;
+    _fileDuration = null;
+    _suspendedAt = null;
+    _broken = null;
+    _recoveries = 0;
+    _recoveredAt = Duration.zero;
+    _watchdog?.cancel();
+    _watchdog = null;
     _lastPosition = null;
     _reopenTarget = null;
     _reopening = null;
@@ -692,6 +979,8 @@ class PlayerTizen extends PlayerBase {
   Future<void> dispose({bool preserveDisplayMode = false}) async {
     if (disposed) return;
     _generation++;
+    _lifecycle?.dispose();
+    _lifecycle = null;
     await _release();
     await super.dispose(preserveDisplayMode: preserveDisplayMode);
   }

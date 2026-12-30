@@ -38,9 +38,14 @@ Playback uses the TV's own player through `video_player_videohole`, not mpv:
   quality to have the server transcode anything it rejects.
 - External subtitles (SRT, WebVTT, ASS) are drawn as plain text. Image-based
   subtitles (PGS, VobSub) are not drawn; have the server burn them in.
-- Files are handed to the TV's player over loopback (`TizenStreamProxy`). The TV
-  refuses to seek in some of them (error -26476510, "invalid state"). A Matroska
-  file is then opened again at the wanted time, so resuming and skipping take a
-  moment and land on the key frame before it (or the next one, when skipping
-  ahead would otherwise not move).
+- Files are handed to the TV's player over loopback (`TizenStreamProxy`, in an
+  isolate of its own so that the video and the interface do not hold each other
+  up). It fetches up to 32 MB ahead. The TV refuses to seek in some files (error
+  -26476510, "invalid state"). For a Matroska file the proxy instead serves a
+  stream that begins at the wanted time: resuming opens the file there straight
+  away, and a skip opens it again. That stream carries its index in front; the
+  log line "the TV seeks (or: does not seek) in a stream with its index up
+  front" tells whether the TV can skip within it.
+- A source that breaks off, or stands still for 15 seconds, is opened again
+  where it stopped. In the background the app holds no source at all.
 - No downloads, external players or system media controls.
